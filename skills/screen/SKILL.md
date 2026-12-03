@@ -8,20 +8,24 @@ version: 2.4.0
 
 **根本目的（用户原话，不得改写）**
 
-> 「准确、快速地操控这块屏幕。」
+> 「让 AI 用最少的回合把这台手机上的事做完，而且不点错」
+>
+> 另一句并列原话：「准确、快速地操控这块屏幕。」（两句都是原话，不合并改写）
 
 一句话：**看一次、点一次、验一次**。变了就不用再看；没变才需要想。
 
 ```bash
 scr look                      # 这一屏有什么（节点能读给清单，读不到自动截图）
 scr tap 设置                  # 找到→点中→等稳定→把新一屏贴回来
-scr type 蓝牙                 # 写进焦点输入框（先 tap 到编辑态）
-scr key back                  # back / home / notifications / enter
+scr type 蓝牙                 # 写进焦点输入框（无焦点时自动点第一个输入框，--into 可指定）
+scr key back                  # back / home / notifications / recents（**没有 enter**，见下）
 scr open 哔哩哔哩            # 启动 App（图标 → 文件夹 → 最近任务 → 全页扫）
 scr do "open:哔哩哔哩" "tap:动画"   # 一串动作一次做完，中间只回一行
 ```
 
 脚本 `/var/minis/skills/screen/scr`（软链到 `/usr/local/bin/scr`）。参数与默认值**一律以 `scr <子命令> --help` 为准**，本文不复述数值。
+
+**过程件只走 scr**：截图一律 `scr shot` / `scr look --shot`（自动缩图、删原图、只留最近几张——会老化，别当长期存档；聊天里贴过的 `minis://workspace/shots/…` 链接被挤掉或过期后会 404）；逐帧录用 `learn_timing.py`（帧在 `workspace/shots/learn/`，`prune()` 24h 后自动回收）。**别直接调 `android-a11y-cli ui screenshot`**——它把 PNG 写进 `attachments/screenshots/`，跟业务无关、不归任何流程管（2026-12-02 实测堆了 14 张 / 6.9MB）；真要调，事后 `scr exp gc --apply`。**读图副本会另存到 `attachments/spillover/`**（app 层按内容哈希写，是聊天图片的持久副本）：scr 不写也不删它，只由 `scr exp gc` 报体积。
 
 ## 命令速查（通用）
 
@@ -31,7 +35,7 @@ scr do "open:哔哩哔哩" "tap:动画"   # 一串动作一次做完，中间只
 | `tap <文字>` | 点文字 | `--nth N` 多命中时选第 N 个；`--expect <正则>` 点后断言 |
 | `xy <x> <y>` | 点设备像素 | `--scale 2` 只在给截图坐标时用；`--verify` 前后截图比像素 |
 | `type <文本>` | 写入输入框 | `--into <文字>` 指定输入框；核对输入框自身文本，不符即 exit 1 |
-| `key <键>` | 按键 | back/home/notifications/enter/recents |
+| `key <键>` | 按键 | back/home/notifications/recents。**无障碍不支持 ENTER/DPAD**：要提交就点页面上的按钮（`scr tap 搜索`/`确定`/`发送`） |
 | `swipe up\|down\|left\|right` | 滑动 | `--dist`。**参数是手指方向**：`up` = 手指往上推 = 内容往上滚 |
 | `open <名字或包名>` | 启动 App | 失败会逐条列出每条路径看到的事实 |
 | `wait <文字>` | 等出现 | `--gone` 等消失；`--timeout`。非法正则自动退回字面匹配 |
@@ -39,19 +43,19 @@ scr do "open:哔哩哔哩" "tap:动画"   # 一串动作一次做完，中间只
 | `shot` | 截图 | `--full` 额外存一份原图 |
 | `do "cmd:参数" …` | 链式执行 | 任一步非 0 即停；**带空格或冒号的参数别塞进 do** |
 | `doctor` | 环境体检 | `--save` 把实测值写进 device.json |
+| `test --steps … --expect-…` | 通用测试：任意步骤序列 + 断言 + 三态 + 可选单参数扫描 + 还原 | 见 `scenarios/experiment.md` |
+| `exp drag\|sweep` | 常用预设（内部就是 `test`）：拖图标到格子 / 自动扫落点悬停 | `--max-trials` 控次数 |
+| `exp gc` | 清自己产出的截图 | 默认 dry-run，只处理超过默认时限的、`--apply` 才删；只动三个白名单目录；另报 `spillover` 与 `/tmp` 体积（只报不删） |
+| `selftest` | **离线**自检判定引擎（不碰设备，毫秒级） | 改判定/断言语义后先跑它 |
+| `suite <file.json>` | 跑用例集：一堆 `{name,steps,expect...}`，逐条三态并汇总 | `only <关键词>` 只跑部分 |
 
-桌面专用的 `grid` / `drag` / `drag-into` **不在本文展开**：它们是单一场景（整理桌面），做法与限制见 `scenarios/desktop.md`。
+桌面专用的 `grid` / `drag` **不在本文展开**：单一场景（整理桌面），做法与限制见 `scenarios/desktop.md`。
 
 ## 手势
 
-日常用 `scr swipe up|down|left|right`，够用就别碰底层。要自己发手势时：
-
-```bash
-android-a11y-cli gesture swipe 900 1400 300 1400 --duration 300
-android-a11y-cli gesture pinch 640 1386 --scale 0.5
-```
-
-拖动（`gesture drag`）是桌面专用，做法与坑见 `scenarios/desktop.md`。
+日常只用 `scr swipe up|down|left|right`（参数是**手指方向**）。要底层手势（`gesture drag`）时，
+做法与坑见 `scenarios/desktop.md`——那里是唯一权威，本文不重复。
+`pinch` 没有封装：真要用双指只能直接 `android-a11y-cli gesture pinch`，本机未实测。
 
 ## 怎么读输出
 
@@ -67,7 +71,7 @@ s7 ☐  智能充电模式 @936,575
 点的时候直接用文字：`scr tap 推荐`。重名会拒绝执行并列出候选（带 `sN`），用 `--nth 2` 或 `sN` 指定。
 
 结论行按命令各不相同（照抄真实输出，改代码要同步改这里）：
-`tap` → `✔ … · 变` / `… · 无变化`；`xy`、`key` → `✔ … · 页面变了` / `… · 页面没动`；
+`tap` → `✔ … · 变` / `… · 无变化`；带 `--expect` 时再加 ` · 预期成立` / ` · 预期未出现!`（**后者 exit 1**）；`xy`、`key` → `✔ … · 页面变了` / `… · 页面没动`；
 `swipe` → `✔ … · 内容动了` / `… · 注入成功，Nms 内内容未变`。
 
 ## 坐标：只有一套
@@ -95,11 +99,11 @@ s7 ☐  智能充电模式 @936,575
 
 | 码 | 含义 | 该怎么办 |
 |---|---|---|
-| 0 | 成功（或"未确认"但动作已下发） | 按输出第一行判断 |
-| 1 | 查不到 / 未确认 / 超时 | 可换叫法或换目标重试 |
-| 2 | 参数或环境不成立（越界坐标、注入失败） | **别重试**，先 `doctor` |
-| 3 | 工具主动拒绝（前台不符、起点在顶部死区） | 换位置或换策略，重复同一命令没用 |
-| 69 | 无障碍服务没在运行 | 让用户去 设置→无障碍 打开 |
+| 0 | 成功 | 按输出第一行确认 |
+| 1 | 查不到 / 未确认 / 超时（`test`/`exp` 判定失败；`tap --expect` 断言不成立） | 可换叫法或换目标重试 |
+| 2 | 参数或写法错（越界坐标、步骤语法错、注入不支持） | **别重试**，先看报错原文；必要时 `doctor` |
+| 3 | blocked：无障碍没在跑、**Agent 授权没给（`PERMISSION_DENIED`）**、前台不是目标窗口、起点在死区、还原不干净 | 先修前置条件，重复同一命令没用 |
+| 4 | `test`/`exp`/`suite` 的 unknown：读不全/判不了 | **不是失败**，重读或等人；别当成功 |
 
 **常见报错**：
 
@@ -116,8 +120,14 @@ s7 ☐  智能充电模式 @936,575
 | 你要做的事 | 读 |
 |---|---|
 | 点按钮、填表、翻页、开 App、看屏幕 | 本文，够了 |
+| **某个 App 里常点的按钮叫什么** | `apps/<App名>.md`（只记文字与坑，不记坐标；新 App 见 `apps/README.md`） |
 | 读桌面布局（格位/空位/小部件）、移动图标 | `scenarios/desktop.md`（找图标点图标用 `scr look` 就够） |
+| 动作可能不生效、要试参数（拖不准/落点没反应） | `scenarios/experiment.md` |
+| **同一动作第 2 次失败** | `references/调试纪律.md`（先答四问，再决定改什么变量） |
+| 要录一段"人怎么做"的逐帧过程 | `learn_timing.py -n 60 --interval 0.12 --sheet`（录完自动出总览图） |
+| 截图堆了、要清缓存 | `scr exp gc`（dry-run 先看，`--apply` 真删；覆盖原始截图与录制帧）、`迁移.md` 第六节 |
 | 想知道"某条限制怎么来的" | `references/实测记录.md`（关键证据，按结论分组） |
+| 想知道注入手势时还能看见什么、三态判据的数字从哪来 | `references/观测通道.md`（证据层，只在改判定或怀疑"没看见≠没发生"时读） |
 | 换手机、重装、或隔很久回来接着改 | **`迁移.md`**（首次部署注意 / 换机顺序 / 改代码后必做） |
 | 改 grid 网格、缩放、前台包名 | `references/设备参数.md` |
 
@@ -127,3 +137,7 @@ s7 ☐  智能充电模式 @936,575
 - 不为了"保险"每步重新确认——工具已经验过了。
 - 不在读不到、截不到的界面上盲点坐标。
 - 不在用户正在用手机时做手势（切前台会打断注入，还可能让图标落错位置）。
+
+## 自查
+
+`python3 /var/minis/shared/tools/check_docs.py`（默认查当前目录）· `python3 scr selftest`（离线判定，项数以末行为准，当前 47 项）· `python3 regress.py`（设备冒烟）

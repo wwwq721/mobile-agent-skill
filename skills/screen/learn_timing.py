@@ -71,6 +71,9 @@ def main():
     ap.add_argument("--purge", action="store_true", help="删掉历史录制帧后退出（只删自己产出的文件）")
     ap.add_argument("--dry-run", action="store_true", help="配合 --purge：只列出将删什么，不动手")
     ap.add_argument("--force", action="store_true", help="允许清理非默认目录（默认只清 workspace/shots/learn）")
+    ap.add_argument("--during", help='录制期间同时执行这条命令，例如 --during "android-a11y-cli gesture drag 489 407 790 407 --hold-ms 500"。'
+                                     "用来录**注入手势本身**：只有和录制分开进程，才看得出注入时截图是否被串行化")
+    ap.add_argument("--sheet", action="store_true", help="录完自动拼一张缩略总览图（sheet.jpg），不用再手写脚本")
     a = ap.parse_args()
     if a.purge:
         root = os.path.abspath(a.out)
@@ -91,6 +94,10 @@ def main():
     os.makedirs(run, exist_ok=True)
     print(f"录制目录 {run}", flush=True)
     print(f"现在开始操作（录 {a.seconds:.0f}s，每 {a.interval}s 一帧）…", flush=True)
+
+    if a.during:
+        subprocess.Popen(["/bin/sh", "-c", a.during],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     from PIL import Image
     t0 = time.time()
@@ -122,6 +129,22 @@ def main():
 
     json.dump(idx, open(os.path.join(run, "index.json"), "w"),
               ensure_ascii=False, indent=1)
+    if a.sheet and idx:
+        from PIL import ImageDraw
+        step = max(1, len(idx) // 40)          # 最多 40 格，够看整体又不糊
+        sel = idx[::step]
+        tw = 200; th = int(tw * 1386 / 640)
+        cols = 6; rows = (len(sel) + cols - 1) // cols
+        sheet = Image.new("RGB", (cols * tw, rows * (th + 14)), "black")
+        dr = ImageDraw.Draw(sheet)
+        for k, it in enumerate(sel):
+            im = Image.open(os.path.join(run, it["frame"])).convert("RGB").resize((tw, th))
+            x = (k % cols) * tw; y = (k // cols) * (th + 14)
+            sheet.paste(im, (x, y + 14))
+            dr.text((x + 2, y + 1), "%.2fs" % it["t"], fill=(255, 255, 0))
+        out = os.path.join(run, "sheet.jpg")
+        sheet.save(out, "JPEG", quality=85)
+        print(f"总览图 {out}（{len(sel)} 格，每 {step} 帧取一）", flush=True)
     if a.clean:
         d, s, why = purge(run)          # 同一个删除口径：只删自己产出的
         print(f"共 {len(idx)} 帧，已按 --clean 删除 {d} 个（跳过 {s} 个不属于本脚本的文件）", flush=True)

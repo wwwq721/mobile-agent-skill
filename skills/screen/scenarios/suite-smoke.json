@@ -1,0 +1,23 @@
+{
+ "cases": [
+  {
+   "name": "回桌面并断言前台",
+   "steps": ["home"],
+   "expect_pkg": ["com.miui.home"]
+  },
+  {
+   "name": "桌面能读到图标（格位断言）",
+   "steps": ["home"],
+   "expect_text": ["设置|相机|笔记"]
+  },
+  {
+   "name": "中间断言：前台是桌面",
+   "steps": ["home", "assert:pkg=com.miui.home"]
+  },
+  {
+   "name": "等待态：3 秒内回到桌面",
+   "steps": ["waitfor:com.miui.home,3"],
+   "ok_if_steps_pass": true
+  }
+ ]
+}

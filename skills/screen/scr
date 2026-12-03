@@ -18,12 +18,21 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 
 WORK = "/var/minis/workspace/shots"     # 过程件，按需保留最近几张
 KEEP = 2
+# 保留策略（2026-12-03 改）：原来只留 KEEP*2=4 个文件、永不老化。
+# 两个实测后果：第 5 张图就把聊天里贴过的 minis://workspace/shots 链接顶成 404；
+# 4 张陈图能躺 10 小时（2026-12-02 20:20 的图到次日 06:34 还在）。
+# WORK_KEEP=8：--full 一张写 view_+full_ 两份，8 个文件=4 屏，够"点前/点后"对比。
+# WORK_TTL=86400：超过一天的即使还在最新 8 个里也删；别改到 1800——
+# 本机：Android 17 机型（4 列 6 行 + Dock），换机用 scr doctor --save 重测
+WORK_KEEP = 8
+WORK_TTL = 86400
 SYS = "com.android.systemui"
 TILE_WORDS = ("截屏", "屏幕截图", "Screenshot")
 EDITOR_HINTS = ("multiscreenshot", "screenshot", "hwscreenshot")
@@ -31,12 +40,12 @@ EDITOR_HINTS = ("multiscreenshot", "screenshot", "hwscreenshot")
 # ---------- 设备档案（换机改这里 + 删 device.json） ----------
 DEVFILE = "/var/minis/skills/screen/device.json"
 # 本机：Android 17 机型（4 列 6 行 + Dock），换机用 scr doctor --save 重测
+# 只放"换机也不会变"的兜底：**格心不在这里**——它是实测值，唯一权威是 device.json。
+# 两处必须一致：2026-11-30 曾出现 DEV_DEFAULT(col3=790) 与 device.json(812) 对不上（22px）；
+# 12-02 复测 col3 真值就是 790——所以"以实测为准"不是空话，默认值也可能是对的那个。
 DEV_DEFAULT = {"w": 1280, "h": 2772, "scale": 0.5, "cols": 4, "rows": 6,
-               "launcher": "com.miui.home",
-               # 实测（look 报出的节点中心，列距 301、行距 326）：旧值 227/502/777/1052、
-               # 560/858…是等分算出来的假坐标，按它点会偏到邻格。
-               "grid_x": [188, 489, 790, 1091],
-               "grid_y": [407, 733, 1059, 1385, 1711, 2037]}
+               "launcher": "com.miui.home"}
+_GRID_WARNED = [False]
 # 屏幕顶部这个比例以内的"下滑"会被系统当成下拉通知/搜索——拖拽起点必须避开，
 # 否则手势被 systemui 吃掉，看起来像"没反应"（踩过两次）。
 TOP_DEAD = 0.15
@@ -48,6 +57,15 @@ def dev():
         d.update({k: v for k, v in (json.load(open(DEVFILE)) or {}).items() if v})
     except Exception:                                          # noqa: BLE001
         pass
+    if not d.get("grid_x") or not d.get("grid_y"):
+        # 没实测过：按等分推算可用，但必须提醒——本机等分值 231/693/1155/1617/2079/2541
+        # 与真值 407/733/1059/1385/1711/2037 差 176–504px，点下去会落到状态栏或屏外。
+        d["grid_x"] = [int(d["w"] * (i + 0.5) / d["cols"]) for i in range(d["cols"])]
+        d["grid_y"] = [int(d["h"] * (i + 0.5) / d["rows"]) for i in range(d["rows"])]
+        if not _GRID_WARNED[0]:
+            _GRID_WARNED[0] = True
+            print("… 格心没实测（device.json 缺 grid_x/grid_y）：先用等分值（本机与真值差 176–504px，可能落到状态栏或屏外）；"
+                  "用 `scr grid` 读本机节点中心后手写进 device.json（`doctor --save` 只量尺寸，不测格心）", file=sys.stderr)
     return d
 
 
@@ -108,7 +126,8 @@ def die(d):
         "PERMISSION_DENIED": "Minis 的 Agent 授权没给，去 设置→权限",
     }.get(code, "")
     print(f"✘ {code} {msg}" + (f"\n  {hint}" if hint else ""))
-    sys.exit(2)
+    # 服务掉线 / 授权没给都属于"前置条件没满足"，统一 blocked=3（旧版一律 2，让人以为参数写错了）
+    sys.exit(3 if code in ("SERVICE_NOT_RUNNING", "PERMISSION_DENIED") else 2)
 
 
 def info():
@@ -445,6 +464,7 @@ def _shrink(src, keep_full=False):
       3. 小图按 KEEP 保留最近几张，因为要留给"点之前/点之后"两张做对比。
     """
     os.makedirs(WORK, exist_ok=True)
+    ok = False          # 预置：缩图抛异常时 finally 也要删原图（旧版用 'ok' in dir() 判断，异常路径漏删）
     d = dev()
     tw, th = int(d["w"] * d["scale"]), int(d["h"] * d["scale"])
     SHOT_SEQ[0] += 1
@@ -466,7 +486,7 @@ def _shrink(src, keep_full=False):
         return None
     finally:
         # 原图（无障碍 takeScreenshot 落在 attachments/screenshots/ 的那张）用完即删
-        if 'ok' in dir() and src != small:
+        if src != small:
             try:
                 os.remove(src)
             except OSError:
@@ -475,23 +495,110 @@ def _shrink(src, keep_full=False):
     return small
 
 
-PRUNE_OK = re.compile(r"^(view|shot|full|prev)[_\w-]*\.(jpg|png)$")
+PRUNE_OK = re.compile(r"^(prev\.(jpg|png)|(view|shot|full)[_-][\w.-]*\.(jpg|png))$")
+# 原始截图目录：android-a11y-cli 每次截图都往这写一张 a11y_<ms>.png，
+# 不归 prune 管的时候会一直堆（2026-12-02 实测 14 张 / 6.9MB，全是各次调试漏下的）。
+CLI_SHOT_DIR = "/var/minis/attachments/screenshots"
+LEARN_DIR = os.path.join(WORK, "learn")
+# app 层写的"聊天图片副本"（文件名是内容 sha1，640×1386 = _shrink 的产物）。
+# scr 不写它、也**不删它**：删了翻聊天记录会破图，且没有第二份、不在 git 里。
+# 只由 gc 报体积，让"没人清的地方"可见（2026-12-03 实测 17 个 / 1.5MB）。
+SPILL_DIR = "/var/minis/attachments/spillover"
+
+
+def report_untouched():
+    """报出两处不在清理范围内、但会长的东西：只报不删。"""
+    for label, d, suffix in (("聊天图片副本（app 写，scr 不删）", SPILL_DIR, ""),
+                             ("其它会话遗留", "/tmp", ".png")):
+        try:
+            ps = [os.path.join(d, f) for f in os.listdir(d) if f.endswith(suffix)]
+        except OSError:
+            continue
+        n = tot = 0
+        for p in ps:
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if os.path.isfile(p):
+                n += 1
+                tot += st.st_size
+        if n:
+            print("… 未清（%s）：%s 共 %d 个 / %.1f MB"
+                  % (label, os.path.join(d, "*" + suffix) if suffix else d, n, tot / 1048576.0))
 
 
 def prune():
-    """只删自己拍的历史截图，别的一律不动。
+    """只删自己产出的过程件，别的一律不动。三处都要扫，少一处就堆：
+
+    1. WORK 直下的 view_/full_ 图（保留最新 WORK_KEEP 个，且超过 WORK_TTL 的即使
+       在最新几个里也删——给聊天里的 minis:// 链接留一天寿命，又不让陈图长期占位）；
+    2. attachments/screenshots/a11y_*.png —— android-a11y-cli 的原始落点。
+       scr 自己走 _shrink 会删，但**任何直接调 CLI 的地方**（脚本、别的 agent、
+       临时排障）都会漏一张下来；这里兜底：10 分钟内一律不动（可能正被别的
+       agent 读），超过 10 分钟的留最近 KEEP 张，且超 WORK_TTL 的也删。
+    3. WORK/learn/<时间戳>/ —— learn_timing 的录制帧，一次几百张。prune 以前只扫
+       WORK 直下，子目录永远清不到（2026-12-02 实测 147 帧 / 5.6MB 躺了 20 小时）。
 
     WORK 里同时住着 lastlook.json（sN 记录）和 secure.json（哪些 App 禁截屏）：
-    按 mtime 无差别删会把它们清掉，于是 sN 保护失效、"禁截屏"缓存每轮重试。
+    按 mtime 无差别删会把它们清掉，于是 sN 保护失效、"禁截屏"缓存每轮重试——所以都按白名单匹配。
     """
     try:
-        fs = [f for f in os.listdir(WORK) if PRUNE_OK.match(f)]
-        fs.sort(key=lambda x: os.path.getmtime(os.path.join(WORK, x)))
-        for f in fs[:-KEEP * 2]:
+        # 每个文件只 stat 一次：mtime 同时用于排序和 TTL 判断（PRoot 里一次 stat ≈100–150µs，
+        # 旧写法排序后为了判断年龄再取一遍，等于把每次截图的清理成本翻倍）。
+        ents = []
+        for f in os.listdir(WORK):
+            if not PRUNE_OK.match(f):
+                continue
+            try:
+                ents.append((os.path.getmtime(os.path.join(WORK, f)), f))
+            except OSError:
+                continue
+        ents.sort()
+        now = time.time()
+        for i, (mt, f) in enumerate(ents):
+            # 留下 = 在最新 WORK_KEEP 个里 且 没超过 WORK_TTL；其余（含"最新但太老"）都删
+            if i >= len(ents) - WORK_KEEP and now - mt <= WORK_TTL:
+                continue
             try:
                 os.remove(os.path.join(WORK, f))
             except OSError:
                 pass
+    except Exception:                                          # noqa: BLE001
+        pass
+    try:
+        ents = []
+        for f in os.listdir(CLI_SHOT_DIR):
+            if not (f.startswith("a11y_") and f.endswith(".png")):
+                continue
+            try:
+                ents.append((os.path.getmtime(os.path.join(CLI_SHOT_DIR, f)), f))
+            except OSError:
+                continue
+        ents.sort()
+        now2 = time.time()
+        for i, (mt, f) in enumerate(ents):
+            age = now2 - mt                                  # 同一个 mtime，不再多 stat 一次
+            if age < 600:                                    # 10 分钟内可能在用
+                continue
+            # 只留最新 KEEP 张；超 WORK_TTL（24h）的即使在这几张里也删——
+            # 否则 2 张陈图永远不会被淘汰（2026-12-03 实测 10 小时前两张还在）。
+            if i >= len(ents) - KEEP and age <= WORK_TTL:
+                continue
+            try:
+                os.remove(os.path.join(CLI_SHOT_DIR, f))
+            except OSError:
+                pass
+    except Exception:                                          # noqa: BLE001
+        pass
+    try:
+        # learn 路径按当前 WORK 现推，不能用模块级 LEARN_DIR：那个在 import 时就冻结了，
+        # selftest 把 WORK 换成临时目录时它仍指真目录（于是自检会删真帧，2026-12-03 复审发现）。
+        learn_dir = os.path.join(WORK, "learn")
+        for d in os.listdir(learn_dir):
+            p = os.path.join(learn_dir, d)
+            if os.path.isdir(p) and time.time() - os.path.getmtime(p) > WORK_TTL:
+                shutil.rmtree(p, ignore_errors=True)
     except Exception:                                          # noqa: BLE001
         pass
 
@@ -592,11 +699,7 @@ def shot_tile(keep_full=False):
         os.remove(src)
     except Exception as e:                                     # noqa: BLE001
         return None, f"PIL {e}"
-    for f in sorted(os.listdir(WORK), key=lambda x: os.path.getmtime(os.path.join(WORK, x)))[:-KEEP * 2]:
-        try:
-            os.remove(os.path.join(WORK, f))
-        except OSError:
-            pass
+    prune()      # 只删自己拍的图；这里曾经有一份无差别删除，会把 lastlook.json/secure.json 一起清掉
     # 只按这一张的 id 删一次；删没删掉以 deleted_count 为准，不信"看起来删了"。
     # 删不掉就把 id 和文件名交出去，由调用方判断，不在这里反复重试。
     r = subprocess.run(["android-photos", "delete", "--ids", str(found["id"]),
@@ -669,12 +772,17 @@ def show_cands(c, target):
 
 
 def tap_node(n, items_index=None):
+    """返回 (how, 最后一次 a11y 回包)。how ∈ node/xy/fail。
+
+    以前 fail 只回字符串，调用方拿不到 error.code，只能猜原因；
+    无障碍恰好在 dump 之后被系统摘掉时（本机常态），真实原因就丢了。
+    """
     r = a11y("tap", "node", n["nodeId"])
     if r.get("ok"):
-        return "node"
+        return "node", r
     c = n["center"]
-    r = a11y("tap", "xy", str(c["x"]), str(c["y"]))
-    return "xy" if r.get("ok") else "fail"
+    r2 = a11y("tap", "xy", str(c["x"]), str(c["y"]))
+    return ("xy", r2) if r2.get("ok") else ("fail", r2)
 
 
 # ---------- 子命令 ----------
@@ -730,18 +838,24 @@ def cmd_tap(a):
             print(f"   候选{i}: {lb}")
         sys.exit(2)
     label, node = cand[(a.nth - 1) if a.nth else 0]
-    how = tap_node(node)
+    how, rr = tap_node(node)
     if how == "fail":
-        print(f"✘ 点击注入失败：{(r.get('error') or {}).get('code')} {(r.get('error') or {}).get('message','')[:80]}")
-        sys.exit(2)
+        die(rr)          # 服务掉线 → blocked(3)；参数错 → 2
     items, s, pkg, ms, changed = watch(s0, a.timeout)
     mark = "✔" if changed else "…"
     line = f"{mark} tap “{label or '(无标签)'}” via {how} · {ms}ms · {'变' if changed else '无变化'}"
+    hit = True
     if a.expect:
-        hit = any(re.search(a.expect, it[0]) for it in items)
+        try:
+            hit = any(re.search(a.expect, it[0]) for it in items)
+        except re.error as e:
+            print(f"✘ --expect 正则写错：{e}")
+            sys.exit(2)
         line += f" · 预期{'成立' if hit else '未出现!'}"
     print(line)
     emit(items, pkg)
+    if not hit:
+        sys.exit(1)      # 断言不成立 = failure；"预期未出现!"不许当成功
 
 
 def cmd_xy(a):
@@ -756,14 +870,19 @@ def cmd_xy(a):
     pre = None
     if a.verify:
         pre = os.path.join(WORK, "prev.jpg")
+        try:
+            os.remove(pre)          # 先清掉上一次留下的基线：否则这次 shot() 失败时
+        except OSError:             # os.path.exists 仍为真，会拿旧图算出一个"看着有效"的像素差
+            pass
         p, _ = shot()
         if p:
             subprocess.run(["cp", p, pre])
+            if not os.path.exists(pre):
+                pre = None
     items0, s0, _, _ = snap()
     r = a11y("tap", "xy", str(x), str(y))
     if not r.get("ok"):
-        print(f"✘ 点击失败 {r.get('error')}")
-        sys.exit(2)
+        die(r)
     if a.verify and pre and os.path.exists(pre):
         items, s, pkg, ms, changed = watch(s0, a.timeout)
         post, err = shot()
@@ -805,8 +924,7 @@ def cmd_type(a):
         time.sleep(0.35)
     r = a11y("input", "text", a.text)
     if not r.get("ok"):
-        print(f"✘ 写入失败 {r.get('error')}")
-        sys.exit(2)
+        die(r)
     time.sleep(0.2)
     nodes = raw_nodes()
     # 只看"我们点进去的那个输入框"现在的文本：整棵树里搜子串会把"打进别处"也算成功。
@@ -828,13 +946,20 @@ KEYMAP = {"back": "back", "返回": "back", "home": "home", "主页": "home",
           "通知": "notifications", "recents": "app_switch", "多任务": "app_switch"}
 
 
+# 无障碍这条路只认这四个键；ENTER/DPAD 要走 `android-shizuku-cli input keyevent`（本机不用 shizuku）。
+# 以前 CMAP 里写着 enter，调用到 CLI 才炸，报错还埋在 INVALID_ARGS 里（2026-12-02 实测踩到）。
+KEY_SUPPORTED = {"back", "home", "notifications", "app_switch"}
+
 def cmd_key(a):
     items0, s0, _, _ = snap()
     k = KEYMAP.get(a.name, a.name)
+    if k not in KEY_SUPPORTED:
+        print(f"✘ 本机无障碍不支持 {a.name!r} 这个键（只支持 back/home/notifications/recents）。")
+        print("  要“提交/确认”，点页面上的按钮：`scr tap 搜索` / `scr tap 确定` / `scr tap 发送`")
+        sys.exit(2)
     r = a11y("input", "key", k)
     if not r.get("ok"):
-        print(f"✘ 按键失败 {r.get('error')}")
-        sys.exit(2)
+        die(r)
     items, s, pkg, ms, changed = watch(s0, a.timeout)
     print(f"{'✔' if changed else '…'} key {k} · {ms}ms · {'页面变了' if changed else '页面没动'}")
     if items:
@@ -855,10 +980,8 @@ def cmd_swipe(a):
     items0, s0, _, _ = snap()
     r = a11y("gesture", "swipe", str(fx), str(fy), str(tx), str(ty))
     if not r.get("ok"):
-        e = r.get("error") or {}
-        print(f"✘ swipe {a.dir} 注入失败：{e.get('code')} {e.get('message','')[:100]}")
         emit(items0, info().get("packageName", ""))
-        sys.exit(2)
+        die(r)
     items, s, pkg, ms, changed = watch(s0, 1200)
     print(f"{'✔' if changed else '…'} swipe {a.dir} · {ms}ms · "
           f"{'内容动了' if changed else f'注入成功，{ms}ms 内内容未变'}")
@@ -969,23 +1092,56 @@ def _via_note(now, pkg):
 def _open_in_folders(label, max_folders=12):
     """图标被收进文件夹时，按页扫是扫不到的——逐个文件夹打开找。
 
-    桌面图标被整理进文件夹是常态（这台机 18 个格子里 10 个是文件夹），
+    桌面图标被整理进文件夹是常态（这台机 18 个格子里 7 个是文件夹），
     不翻文件夹就等于"App 装没装全看运气"。找到就点，其余原路退回。
+    **文件夹不止当前页有**：翻页逐个找，最后回到起始页。
     """
     if not label:
         return False, "没有可用的显示名"
-    all_folders = [(x, y) for t, x, y in _icons_normal()[0] if t == "(文件夹)"]
-    folders = all_folders[:max_folders]
-    for i, (x, y) in enumerate(folders):
-        a11y("tap", "xy", str(x), str(y))
-        time.sleep(0.55)
-        for n in raw_nodes():
-            if n.get("clickable") and lbl(n) == label:
-                tap_node(n)
-                return True, f"第 {i+1} 个文件夹里找到"
-        a11y("input", "key", "back")           # 没找到就退出来，别把用户留在文件夹里
-        time.sleep(0.3)
-    return False, f"翻了 {len(folders)} 个文件夹（本页共 {len(all_folders)} 个），没有“{label}”"
+    # 必须先预热：普通桌面平时不暴露图标节点，不预热这里会读到"本页共 0 个文件夹"，
+    # 于是"App 收在文件夹里"就被误判成"没装"（2026-11-30 回归暴露的假阴性）。
+    if not _warm_desktop():
+        return False, "桌面图标没暴露（预热失败），翻不到文件夹：先 scr doctor"
+    d = dev()
+    cur, total = _page_of(raw_nodes())
+    total = min(total or 1, 6)
+    if cur and cur != 1:
+        _goto_page(d, 1, total)
+    start = cur or 1
+    tried, pages = 0, 0
+    try:
+        for i in range(total):
+            if tried >= max_folders:
+                break
+            pages += 1
+            folders = [(x, y) for t, x, y in _icons_normal()[0] if t == "(文件夹)"]
+            for x, y in folders:
+                if tried >= max_folders:
+                    break
+                tried += 1
+                a11y("tap", "xy", str(x), str(y))
+                time.sleep(0.55)
+                for n in raw_nodes():
+                    if n.get("clickable") and lbl(n) == label:
+                        tap_node(n)
+                        return True, f"第 {i+1} 页第 {tried} 个文件夹里找到"
+                a11y("input", "key", "back")           # 没找到就退出来，别把用户留在文件夹里
+                time.sleep(0.3)
+            if i == total - 1:
+                break
+            _swipe_page(d, +1)
+            nxt, _t = _wait_page(cur)
+            if nxt is None or nxt == cur:
+                break
+            cur = nxt
+    finally:
+        for _ in range(total + 1):
+            c, _t = _page_of(raw_nodes())
+            if c is None or c <= start:
+                break
+            _swipe_page(d, -1)
+            _wait_page(c)
+    return False, f"翻了 {tried} 个文件夹（{pages} 页），没有“{label}”"
 
 
 def cmd_open(a):
@@ -1030,7 +1186,9 @@ def cmd_open(a):
     except subprocess.TimeoutExpired:
         out, open_ok = "android-open 超时（10s）", False
     tried.append("intent")
-    ok1, now1 = front_is_target(2.0) if open_ok else (False, "")
+    # 1.0s 而非 2.0s：本机 MIUI 拦后台启动是"立刻失败"，2s 只是白等（2026-12-02 实测基线 4.6s）。
+    # 放行判据仍是 front_is_target（前台换成非桌面包才算成功），所以慢启动也不会被误判成失败后乱点。
+    ok1, now1 = front_is_target(1.0) if open_ok else (False, "")
     if ok1:
         items, s, now, _ = snap()
         print(f"✔ open {pkg} via intent · {int((time.time()-t0)*1000)}ms" + _via_note(now, pkg))
@@ -1039,19 +1197,34 @@ def cmd_open(a):
     # ② 桌面图标 / ③ 最近任务
     # 顺序按"便宜且常见"排：当前页图标/文件夹（本地、最快）→ 最近任务 → 全页扫描。
     # 文件夹必须在全页扫描之前：桌面上的图标本来就大量收在文件夹里，先扫全页会白等 10s。
-    for name, fn in (("当前页图标", lambda: _open_by_icon(label, max_pages=1)),
-                     ("当前页文件夹", lambda: _open_in_folders(label)),
-                     ("最近任务", lambda: _open_by_recents(label)),
-                     ("桌面图标", lambda: _open_by_icon(label))):
-        tried.append(name)
-        hit, note = fn()
-        obs.append(f"{name}：{note}")
-        ok2, now2 = front_is_target(2.2) if hit else (False, "")
-        if ok2:
-            items, s, now, _ = snap()
-            print(f"✔ open {pkg} via {name}（{label}）· {int((time.time()-t0)*1000)}ms" + _via_note(now, pkg))
-            emit(items, now)
-            return
+    # 桌面有 0.5–2s 的预热窗口（刚回 home 时图标还没进无障碍树，见 实测记录 §3）。
+    # 本轮回归踩过：回 home 后立刻 open，四条路由全在空树上秒回失败 → 判"打不开"。
+    # 所以"前台还是桌面且一条路由都没命中"时，等一轮再试一次图标类路由（最近任务不重试，它不吃预热）。
+    rounds = (1, 2)
+    for rnd in rounds:
+        # 最近任务放第一位：不预热、不进编辑模式、不动桌面页码，实测比图标路线快一个数量级。
+        # 图标路线在 HyperOS 上要先长按桌面进编辑模式（_warm_desktop）才读得到图标，
+        # 屏幕上能看见"长按/闪一下"，用户会以为命令出错——能避开就避开。
+        for name, fn in (("最近任务", lambda: _open_by_recents(label)),
+                         ("当前页图标", lambda: _open_by_icon(label, max_pages=1)),
+                         ("当前页文件夹", lambda: _open_in_folders(label)),
+                         ("桌面图标", lambda: _open_by_icon(label))):
+            if rnd > 1 and name == "最近任务":
+                continue
+            tried.append(f"{name}#{rnd}")
+            hit, note = fn()
+            obs.append(f"{name}#{rnd}：{note}")
+            ok2, now2 = front_is_target(2.2) if hit else (False, "")
+            if ok2:
+                items, s, now, _ = snap()
+                print(f"✔ open {pkg} via {name}（{label}）· {int((time.time()-t0)*1000)}ms" + _via_note(now, pkg))
+                emit(items, now)
+                return
+        if rnd == 1:
+            cur = info().get("packageName", "")
+            if cur != launcher:      # 已经不在桌面了（例如跳到了系统组件页）：别再等
+                break
+            time.sleep(0.9)          # 让桌面图标进树
 
     items, s, now, _ = snap()
     ms = int((time.time() - t0) * 1000)
@@ -1114,32 +1287,6 @@ def _page_of(nodes):
     return None, None
 
 
-def _edit_mode(on=True):
-    """进/退桌面编辑模式，返回是否处于该模式。
-
-    为什么要进编辑模式：普通桌面下 HyperOS 一个图标节点都不暴露（只有状态栏），
-    长按空白进"编辑"后，34 个图标全变成带坐标的可读节点——这是精确读布局的唯一入口。
-    """
-    W, H = screen_size()
-    for n in raw_nodes():
-        if lbl(n) == "完成":
-            if on:
-                return True
-            a11y("tap", "node", n["nodeId"])
-            time.sleep(0.7)
-            return False
-    if not on:
-        return True
-    # 空白点长按：0.78H 一带（最后一行与页码点之间）通常没图标，备用两档
-    for fy in (0.78, 0.86, 0.70):
-        for fx in (0.5, 0.12, 0.88):
-            a11y("tap", "xy", str(int(W * fx)), str(int(H * fy)), "--long")
-            time.sleep(1.0)
-            if any(lbl(n) == "完成" for n in raw_nodes()):
-                return True
-    return False
-
-
 def _icons_now():
     """编辑模式下的图标清单 [(name, x, y)]，按网格容差过滤掉工具条/气泡。"""
     d = dev()
@@ -1196,19 +1343,33 @@ def _wait_page(prev, timeout=2.5):
     return cur, total
 
 
+_COORD_STALE = [False]
+
+
 def _icons_normal():
     """普通桌面下的图标清单 [(name, x, y)]，外加小部件。
 
     坐标口径与 look/xy 一致（节点中心）。为什么不用编辑模式：编辑模式是缩略布局，
-    豌豆荚 502,560 / 计算器 227,1156，普通桌面是 489,407 / 188,1059，差 40–150px，
-    按编辑模式的坐标点会落到邻格。
+    豌豆荚 502,560 / 计算器 227,1156，普通桌面是 489,407 / 188,1059——两套差 13～39（列）/12～153（行）px，
+    半格 163px，算不出"会跨格"；别混用的真实理由是来源不同、从没做过同屏对照。
     过滤用区域而不是"离格子中心多近"：后者会把 2×2 小部件（系统工具中心 940,1560，
     离最近的格子中心 150px）当噪声丢掉。
     """
     d = dev()
     gx, gy = d["grid_x"], d["grid_y"]
     out, widgets, seen = [], [], set()
-    for n in raw_nodes():
+    nodes_all = raw_nodes()
+    # 坐标系校验：正常桌面图标应贴近格点（±80px）；差太远说明读到的是编辑态快照，
+    # 那时坐标整体偏一行（实测 y 偏 +125），拿它去点会落到相邻图标上。
+    pts = [(n["center"]["x"], n["center"]["y"]) for n in nodes_all
+           if n.get("center") and 150 <= n["center"]["x"] <= 1150 and 280 <= n["center"]["y"] <= 2185]
+    if pts:
+        def _near(px, py):
+            return min(abs(px - cx) + abs(py - cy) for cx in gx for cy in gy)
+        errs = sorted(_near(px, py) for px, py in pts)[:6]
+        if errs and sum(errs) / len(errs) > 90:
+            _COORD_STALE[0] = True
+    for n in nodes_all:
         t = lbl(n)
         if t and (PAGE_RE.search(t) or t in EDIT_CHROME):
             continue
@@ -1254,8 +1415,8 @@ def _warm_desktop():
     HyperOS 桌面平时只暴露 Dock 和页码，页面上的图标一个都不给（实测：28 个节点，
     可点的只有夸克/电话/微信/QQ）。进出一次编辑模式之后，图标会在普通桌面上暴露
     一段时间，且坐标是**普通桌面那一套**——编辑模式里图标是缩略布局，豌豆荚 502,560、
-    计算器 227,1156，而普通桌面是 489,407 / 188,1059，差 40–150px，按编辑模式的坐标
-    去点正好落到邻格（我据此点开过 ToDesk）。
+    计算器 227,1156，而普通桌面是 489,407 / 188,1059——差列 13–39px、行 12–153px，按编辑模式的坐标
+    去点会偏出图标中心（2026-11-19 曾因此点开邻格 ToDesk；那次没做同屏对照，算现象不算证据）。
     """
     if _icons_normal()[0]:
         return True
@@ -1286,6 +1447,12 @@ def cmd_grid(a):
         print("✘ 桌面图标不可读（进出编辑模式也没让它们进无障碍树）：改用 scr look 或 scr shot 看图")
         sys.exit(2)
     cur, total = _page_of(raw_nodes())
+    if cur is None:                       # 文件夹视图/搜索页等没有页码，不能当成桌面
+        print("✘ 当前不在桌面主页（读到页码为空）：现在多半在文件夹里或用 App 里，先 scr key back / home")
+        sys.exit(1)
+    if total and total >= 6:              # 编辑模式总页数会多 1（多出一个"更多页"）
+        print(f"✘ 现在在桌面编辑模式（共 {total} 页）：先点“完成”再读，编辑态的坐标是另一套")
+        sys.exit(1)
     start_page = cur or 1
     total = total or a.pages or 5
     if a.all or a.pages:                      # 盘点才翻页；默认只读当前页（快、且不扰动布局）
@@ -1331,6 +1498,9 @@ def cmd_grid(a):
     print(f"桌面 {d['cols']}×{d['rows']} · {W}×{H} · 共 {total} 页"
           f" · 当前停在第 {now_page or start_page} 页")
     print("\n".join(lines))
+    if _COORD_STALE[0]:
+        print("⚠ 无障碍这次的坐标与网格不符（疑似编辑态快照，y 会整体偏一行）："
+              "别按上面的坐标点/拖，重跑一次 grid 让图标重新暴露")
     if a.json:
         json.dump([{"page": p,
                     "icons": [{"name": n, "x": x, "y": y,
@@ -1356,105 +1526,13 @@ def _dump_sig():
 def _gesture_drag(x1, y1, x2, y2, hold_ms=800, dur_ms=900, end_hold_ms=600):
     """原生拖拽（1.16-beta.8+）：一根手指按下→按住→移动→落点按住→抬起。
 
-    返回 (ok, 说明)。旧版本没有这个子命令，会回 {"error": ...} 或非 0，调用方据此退回抖动法。
+    返回 (ok, 说明)。旧版本没有这个子命令，会回 {"error": ...} 或非 0；调用方直接判失败。
     """
     r = a11y("gesture", "drag", str(x1), str(y1), str(x2), str(y2),
              "--hold-ms", str(hold_ms), "--duration", str(dur_ms), "--end-hold-ms", str(end_hold_ms))
     ok = bool(r.get("ok"))
     d = r.get("data") or {}
     return ok, f"holdMs={d.get('holdMs')} totalMs={d.get('totalMs')}"
-
-def _drag_a11y_jitter(x1, y1, x2, y2, hold_ms=2500, pick_ms=480, speed=300,
-                      edge=None, edge_ms=700):
-    """抖动法拖拽：一个连续过程，按下→按住→移动→落下，中间不抬手。
-
-    `gesture path` 的 `--duration` 是**按路径几何长度均分**给每个点的，不是按点数。
-    这条事实决定了所有参数怎么算：
-
-      ①拿起 pick_ms（默认 480）：±3px 方波。实测长按阈值 450–500ms，
-         <450ms 图标没拿起、整段位移被桌面当成下滑（弹搜索）或翻页；
-         >550ms 才开始动会先弹应用菜单。
-      ②移动 按 speed 走（默认 300px/s ≈ 12.6px/点）。太快会被判甩动，落点变"插入"。
-      ③落点悬停 hold_ms：原地抖动。停死等于松手，必须一直微动。
-      ④抬手前继续微动，落点才不飘。
-
-    edge="l"/"r"：跨页路径——拿起 → 拖到屏幕左/右边缘停 edge_ms 等翻页 → 再走到落点。
-    跨页只能一次注入做完（a11y 没有"按住不放跨越两次调用"的能力）。
-    """
-    MSPP = 42
-    box = 3        # ±3px：留在触摸阈值内
-
-    def shiver(x, y, n):
-        return [(x + (box if i % 2 else -box), y + (box if (i // 2) % 2 else -box))
-                for i in range(n)]
-
-    W, _H = screen_size()
-    dist = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
-    step = max(8, speed * MSPP / 1000.0)
-    n_settle = 6
-    BUDGET = 5200      # 实测系统在 5.9–6.2s 取消整条 path
-    n_hold = max(4, int(hold_ms / MSPP))
-
-    if edge:
-        fast = step * 6                      # 跨页段长，不提速会顶到取消阈值
-        # 别贴到 18px：两侧是返回手势区，指尖在里面拖会被当成"返回"。70px 在图标列之外。
-        ex = 70 if edge == "l" else W - 70
-        sx = x1 + (120 if ex > x1 else -120)
-        n_seg1 = max(2, int(abs(sx - x1) / step))
-        n_seg2 = max(2, int(abs(ex - sx) / fast))
-        n_edge = max(4, int(edge_ms / MSPP))
-        n_move = max(2, int(abs(x2 - ex) / fast))
-        n_other = n_seg1 + n_seg2 + n_edge + n_move + n_hold + n_settle
-        lo = abs(sx - x1) + abs(ex - sx) + abs(x2 - ex) + 3 * (n_edge + n_hold + n_settle)
-    else:
-        n_move = max(2, int(dist / step))
-        n_other = n_move + n_hold + n_settle
-        lo = dist + 3 * (n_hold + n_settle)
-
-    # 核心修正：pick 段的点数必须按"整条路径长度"反算。
-    # 固定 11 点抖动在页内只值约 430ms（勉强够），跨页长路径下只值约 90ms——
-    # 于是整段被当成滑动，图标没拿起、桌面却翻了一页。二分求点数，让这一段刚好值 pick_ms。
-    def pick_span(k):
-        lp = k * 2 * box
-        return lp / (lp + lo) * (k + n_other) * MSPP
-
-    lo_k, hi_k = 2, 400
-    while lo_k < hi_k:
-        mid = (lo_k + hi_k) // 2
-        if pick_span(mid) < pick_ms:
-            lo_k = mid + 1
-        else:
-            hi_k = mid
-    n_pick = lo_k
-
-    total = (n_pick + n_other) * MSPP
-    if total > BUDGET:                       # 超预算先砍悬停，给落点留 6 点微动
-        cut = min(n_hold - 6, (total - BUDGET) // MSPP)
-        if cut > 0:
-            n_hold -= cut
-            n_other -= cut
-            total = (n_pick + n_other) * MSPP
-
-    pts = shiver(x1, y1, n_pick)
-    if edge:
-        pts += [(round(x1 + (sx - x1) * i / n_seg1), y1) for i in range(1, n_seg1 + 1)]
-        pts += [(round(sx + (ex - sx) * i / n_seg2), y1) for i in range(1, n_seg2 + 1)]
-        # 贴边"推"：原地 ±3px 会被当成手指停住，翻页不触发；在内侧 12px 来回推进才认。
-        pts += [(ex - (12 if k % 2 else 0), y1 + (2 if k % 4 < 2 else -2))
-                for k in range(n_edge)]
-        pts += [(round(ex + (x2 - ex) * i / n_move), round(y1 + (y2 - y1) * i / n_move))
-                for i in range(1, n_move + 1)]
-    else:
-        pts += [(round(x1 + (x2 - x1) * i / n_move), round(y1 + (y2 - y1) * i / n_move))
-                for i in range(1, n_move + 1)]
-    pts += shiver(x2, y2, n_hold)
-    pts += shiver(x2, y2, n_settle)
-    path = ":".join(f"{px},{py}" for px, py in pts)
-    r = a11y("gesture", "path", path, "--duration", str(total))
-    if os.environ.get("SCR_DRAG_DEBUG"):
-        print(f"  [drag] pick={n_pick}点≈{pick_span(n_pick):.0f}ms move={n_move} "
-              f"hold={n_hold} edge={n_edge if edge else 0} total={total}ms", file=sys.stderr)
-    return bool(r.get("ok"))
 
 def _order_cells(icons):
     """当前页按阅读顺序（行优先）排好的格子 [(name, row, col, x, y)]。"""
@@ -1466,138 +1544,12 @@ def _order_cells(icons):
     out.sort(key=lambda t: (t[1], t[2]))
     return out
 
-def cmd_drag_into(a):
-    """把图标拖到指定格子（文件夹就按格子指，它没有名字）。
-
-    **落点默认按"拖之前"的格子中心，不做回填补偿**（--shift 才补偿）。
-    2026-11-26 实测：拖到文件夹原位时，有时合并、有时被挤成插入，说明"补偿/不补偿"
-    两种简单规则都不足以解释 launcher 的行为；先按格心落，再读结果判断，别预先补偿。
-
-    落点用格子中心（=图标中心）。指尖与图标中心的偏差用 --grab-dx/--grab-dy 修。
-
-    用法：scr drag-into "某个 App" r6c1 [--grab-dx 0 --grab-dy -20]
-    """
-    import re as _re
-    if not _warm_desktop():
-        print("✘ 桌面图标没进无障碍树（预热失败），无法安全读数：先 scr doctor")
-        sys.exit(2)
-    icons = _icons_normal()[0]
-    if not icons:
-        print("✘ 当前桌面读不到图标：先 scr doctor")
-        sys.exit(2)
-    cells = _order_cells(icons)
-    hits = [c for c in cells if c[0] == a.src] or [c for c in cells if a.src in c[0]]
-    if not hits:
-        print(f"✘ 当前页 {len(cells)} 个图标里没有 “{a.src}”：{', '.join(c[0] for c in cells)}")
-        sys.exit(1)
-    if len(hits) > 1:
-        print(f"✘ “{a.src}” 命中 {len(hits)} 个（{'、'.join(f'r{c[1]}c{c[2]}' for c in hits)}）：说全名")
-        sys.exit(1)
-    src = hits[0]
-    cells_src_name = src[0]
-    m = _re.fullmatch(r"[rR](\d)[cC](\d)", a.dst)
-    if not m:
-        print("✘ 目标要给格子，如 r3c1（文件夹在无障碍里没有文字，只能按格子指）")
-        sys.exit(2)
-    tr, tc = int(m.group(1)), int(m.group(2))
-    d = dev()
-    if not (1 <= tr <= len(d["grid_y"]) and 1 <= tc <= len(d["grid_x"])):
-        print(f"✘ 格子 {a.dst} 越界：本机 {len(d['grid_y'])} 行 × {len(d['grid_x'])} 列")
-        sys.exit(2)
-    # 抬起后回填：位于起点之后的项整体前移一位 → 目标的实际落点是"它前一位"的格子
-    idx_src = next(i for i, c in enumerate(cells) if c is src)
-    idx_dst = next((i for i, c in enumerate(cells) if c[1] == tr and c[2] == tc), None)
-    if not a.shift or idx_dst is None:
-        print(f"… 直接落 r{tr}c{tc}（对准格子中心；实测目标在落下前不会先移动）")
-    elif idx_dst > idx_src:
-        real = cells[idx_dst - 1]
-        print(f"… 抬起后回填：{a.dst} 会前移到 r{real[1]}c{real[2]}，按那里落")
-        tr, tc = real[1], real[2]
-    elif idx_dst is not None and idx_dst < idx_src:
-        real = cells[idx_dst + 1]
-        print(f"… 起点在目标之后：{a.dst} 不动，落点取 r{real[1]}c{real[2]}（后一位）")
-        tr, tc = real[1], real[2]
-    cols_n = len(d["grid_x"])
-
-    def _idx(r, c):
-        return (r - 1) * cols_n + (c - 1)
-
-    def _drop(ax, ay, bx, by):
-        ok, _det = _gesture_drag(ax, ay, bx, by, hold_ms=a.pick, dur_ms=900, end_hold_ms=a.hold)
-        if not ok:
-            print("… 原生 gesture drag 不可用，退回抖动兜底")
-            ok = _drag_a11y_jitter(ax, ay, bx, by, a.hold, a.pick, a.speed)
-        time.sleep(1.0)
-        return ok
-
-    def _reread():
-        best = []
-        for _ in range(3):
-            _warm_desktop()
-            cur = _icons_normal()[0]
-            if len(cur) > len(best):
-                best = cur
-            time.sleep(0.4)
-        return _order_cells(best)
-
-    def _anchor(r, c):
-        return (d["grid_x"][c - 1] + a.grab_dx, d["grid_y"][r - 1] + a.grab_dy)
-
-    cur_page = _page_of(raw_nodes())[0]
-    j = _idx(tr, tc)
-    occupied = {_idx(c[1], c[2]) for c in cells}
-
-    # 规范化：源在目标之前时，"插入位"会抢在合并前——先把图标搬到目标之后的空格，再按"源在后"落
-    if _idx(src[1], src[2]) < j:
-        holes = [k for k in sorted(occupied.symmetric_difference(range(_idx(1, 1), _idx(d["rows"], cols_n) + 1)))
-                 if k > j]
-        if holes:
-            hr, hc = divmod(holes[0], cols_n)
-            hr, hc = hr + 1, hc + 1
-            print(f"… 源在目标之前：先落到 r{hr}c{hc}（目标之后的空格），再合进去")
-            _drop(src[3], src[4], *_anchor(hr, hc))
-            cells = _reread()
-            src = next((c for c in cells if c[0] == cells_src_name), None) or \
-                  next((c for c in cells if c[0] == src[0]), None)
-            if not src:
-                print("✘ 规范化这一步后找不到被拖图标：先 scr grid 看现状，别重跑")
-                sys.exit(1)
-        else:
-            print("… 目标之后没有空格：直接落（可能变成插入，落完会核）")
-
-    pre = len(cells)
-    x2, y2 = _anchor(tr, tc)
-    print(f"… 拖 “{src[0]}” r{src[1]}c{src[2]} → 落点 r{tr}c{tc} ({x2},{y2}) · 第 {cur_page or '?'} 页")
-    ok = _drop(src[3], src[4], x2, y2)
-    post = _reread()
-    still = [c for c in post if c[0] == src[0]]
-    folder_there = any(c[0] == "(文件夹)" and (c[1], c[2]) == (tr, tc) for c in post)
-    inside = None
-    if not still and folder_there:                # 图标离桌且目标格仍是文件夹 → 开进去核对
-        a11y("tap", "xy", str(x2), str(y2))
-        time.sleep(1.3)
-        inside = '"found":true' in a11y("scroll", "to-text", src[0])
-        a11y("input", "key", "back")
-        time.sleep(0.9)
-    if inside:
-        print(f"✔ 已并入 r{tr}c{tc}：“{src[0]}”在文件夹内可见，页面 {pre} → {len(post)} 项")
-        return
-    where = (f"r{still[0][1]}c{still[0][2]}" if still else "已不在桌面")
-    print(f"✘ 没并进去：“{src[0]}” {where}；页面 {pre} → {len(post)} 项；"
-          f"目标格{'仍是文件夹' if folder_there else '已不是文件夹（被挤走=插入）'}")
-    if not folder_there and a.rollback:
-        back = next((c for c in cells if c[0] == src[0]), None)
-        if back:
-            print(f"… 回滚：把 “{src[0]}” 从 {where} 拖回原格 r{back[1]}c{back[2]}")
-            _drop(still[0][3], still[0][4], *_anchor(back[1], back[2])) if still else None
-    print("  下一次先 scr grid 看实际情况再决定，别直接重跑")
-    sys.exit(1)
-
 def cmd_drag(a):
     """把 (x1,y1) 的图标长按拖到 (x2,y2)，拖完给结论。
 
-    默认走原生 `gesture drag`（1.16-beta.8+，一根手指按下→按住→移动→落点按住→抬起）；
-    老版本没有该子命令时才退回抖动法（--backend a11y 可强制走它）。
+    走原生 `gesture drag`（1.16-beta.8+，一根手指按下→按住→移动→落点按住→抬起）。
+    **没有抖动兜底**：抖动是旧版没有真按住时的近似手段，本机已具备真按住，留着只会
+    让"没拿起"被误判成"位置变了"（2026-11-27 实测：抖动路径回包成功但画面零变化）。
     """
     if a.on_desktop:
         pkg0 = info().get("packageName", "")
@@ -1618,21 +1570,12 @@ def cmd_drag(a):
     pre_shot = None
     if pre_sig is None:
         pre_shot, _e = shot()
-    used, ok, detail = None, False, ""
-    if a.backend != "a11y":
-        ok, gdetail = _gesture_drag(x1, y1, x2, y2, hold_ms=a.pick, dur_ms=max(200, a.ms),
-                                    end_hold_ms=a.hold)
-        if ok:
-            used, detail = "a11y-drag", gdetail
-        elif a.backend == "drag":
-            print("✘ 本机 android-a11y-cli 不支持 gesture drag（需 1.16-beta.8+）："
-                  "升级 app，或用 --backend a11y 走抖动兜底")
-            sys.exit(2)
-        else:
-            print("… 原生 gesture drag 不可用，退回抖动兜底")
+    ok, detail = _gesture_drag(x1, y1, x2, y2, hold_ms=a.pick, dur_ms=max(200, a.ms),
+                               end_hold_ms=a.hold)
+    used = "a11y-drag"
     if not ok:
-        ok = _drag_a11y_jitter(x1, y1, x2, y2, a.hold, a.pick, a.speed, a.edge, a.edge_ms)
-        used, detail = "a11y-jitter", ""
+        print("✘ 本机 android-a11y-cli 不支持 gesture drag（需 1.16-beta.8+）：升级 app")
+        sys.exit(2)
     time.sleep(0.8)
     if pre_sig is not None:                      # 有节点：按结构比，最硬
         post = _dump_sig()
@@ -1649,11 +1592,8 @@ def cmd_drag(a):
             print(f"⚠ 像素差 {d}%：整屏都变了，多半没拿起（整段位移被当成下滑/翻页/长按菜单）")
         basis = f"像素差 {d}%" if d is not None else "像素差取不到"
     post_page = _page_of(raw_nodes())[0]
-    if a.edge and pre_page and post_page and pre_page == post_page:
-        print(f"⚠ 边缘停留没触发翻页（仍停在第 {post_page} 页）：加大 --hold（跨页悬停），"
-              "或确认 --edge 方向和目标页的相对位置")
     # 跨页拖拽本来就要翻页，别把"页面变了"当成"没拿起"
-    flipped = bool(pre_page and post_page and pre_page != post_page) and not a.edge
+    flipped = bool(pre_page and post_page and pre_page != post_page)
     if flipped:                                # 拿起失败时，剩下的位移被桌面当成翻页
         print(f"✘ 没拿起，变成了翻页：桌面 {pre_page} → {post_page} 页（via {used}）")
         print("  下一步：先把桌面翻回去；拖拽见 SKILL.md 的通道限制说明")
@@ -1664,6 +1604,756 @@ def cmd_drag(a):
     if not changed:
         print("  下一步：scr grid 看实际落点；跨页可加大 --hold（边缘悬停时长）")
         sys.exit(1)
+
+
+def _exp_snapshot(warm=True):
+    """实验用的"状态读数"：把一屏压缩成可判定、可比对的结构。
+
+    返回 {"ok","pkg","page","icons","cells","sig","why"}。
+    读不到就给 ok=False + why —— 三态判定里的 unknown 全靠这个，绝不拿"空"当"没变"。
+    """
+    try:
+        pkg = info().get("packageName") or "?"
+        nodes = raw_nodes()
+    except SystemExit:
+        return {"ok": False, "why": "dump 失败/服务掉线", "pkg": "?"}
+    page = _page_of(nodes)[0]
+    if pkg == dev()["launcher"]:
+        if warm:
+            _warm_desktop()
+        icons = _icons_normal()[0]
+        if not icons:
+            return {"ok": False, "why": "桌面图标没进无障碍树（预热失败），读不到落点",
+                    "pkg": pkg, "page": page}
+        cells = _order_cells(icons)
+        # 桌面也要给 items：断言 --expect-text/--expect-gone 靠它，缺了会恒真/恒假（审核 S1#3）
+        items = [(c[0], c[3], c[4]) for c in cells]
+        return {"ok": True, "pkg": pkg, "page": page, "icons": icons, "cells": cells,
+                "items": items,
+                "sig": "|".join(f"{c[0]}@{c[1]},{c[2]}" for c in cells)}
+    items = build(nodes)
+    if len(items) < 3:
+        return {"ok": False, "why": f"前台 {pkg} 只读到 {len(items)} 项", "pkg": pkg, "page": page}
+    labels = sorted(it[0] for it in items)
+    return {"ok": True, "pkg": pkg, "page": page, "icons": [], "cells": [], "items": items,
+            "sig": hashlib.sha1("\n".join(labels).encode()).hexdigest()[:12]}
+
+
+def _exp_best(tries=2):
+    """读一次屏幕，读不全就重读，取图标最多的那次。
+
+    实测：预热后图标暴露有 0.5–2s 窗口，同一页连读会得到 5 个/3 个/0 个三种结果
+    （2026-11-30 复现）。拿"这次少读了一个"当"图标不见了"会判成 failure——
+    实测就发生过一次假失败（Edge 明明还在 6-3）。所以读数弱的时候一律多读两次。
+    """
+    best, last = None, None
+    for _ in range(tries):
+        cur = _exp_snapshot()
+        last = cur if cur.get("ok") else last
+        if not cur["ok"]:
+            best = best or cur
+            continue
+        # 只比"图标数量"取更全的一次；pkg/items 一律用最后一次（否则会拿过渡期的旧 pkg 判失败）
+        if (best is None or not best.get("ok")
+                or len(cur.get("icons") or []) > len(best.get("icons") or [])):
+            best = cur
+        if len(cur.get("icons") or []) >= 8 or (cur.get("items") and cur.get("pkg") != dev()["launcher"]):
+            break
+        time.sleep(0.25)
+    if best and best.get("ok") and last and last.get("ok"):
+        best = dict(best, pkg=last.get("pkg") or best.get("pkg"),
+                    items=last.get("items") or best.get("items"),
+                    page=last.get("page") or best.get("page"))
+    return best or {"ok": False, "why": "读不到屏幕"}
+
+
+def _exp_cell_of(cells, name):
+    hit = [c for c in cells if c[0] == name]
+    return (hit[0][1], hit[0][2]) if len(hit) == 1 else None
+
+
+def _exp_cells_map(cells):
+    return {c[0]: (c[1], c[2]) for c in cells}
+
+
+# ---------- 动作注册表：每种"动作类实验"只提供 run/judge 两件事 ----------
+def _folder_contains(x, y, name):
+    """打开 (x,y) 处的文件夹核对成员。返回 True/False 确定结论；**读不到返回 None**（三态里算 unknown）。
+
+    旧版读不到也返回 False，会把"没打开成功"判成"里面没有"（子 agent 复核指出）。
+    """
+    r = a11y("tap", "xy", str(x), str(y))
+    if not r.get("ok"):
+        return None
+    time.sleep(1.3)
+    try:
+        nodes = raw_nodes()
+    except SystemExit:
+        return None
+    found = any(n.get("clickable") and lbl(n) == name for n in nodes)
+    opened = len([n for n in nodes if lbl(n)]) >= 3 or found    # 打开失败时树里只有状态栏
+    a11y("input", "key", "back")
+    time.sleep(0.8)
+    if not found and not opened:
+        return None
+    return found
+
+
+
+
+def _exp_log(path, row):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
+def _t_snapshot():
+    return _exp_best(tries=3)
+
+
+def _t_maps(snap):
+    """名字→(r,c)；重名给 None。文件夹按格位集合另算。"""
+    m, dup = {}, set()
+    for c in snap.get("cells") or []:
+        if c[0] == "(文件夹)":
+            continue
+        if c[0] in m:
+            dup.add(c[0])
+        m[c[0]] = (c[1], c[2])
+    for n in dup:
+        m[n] = None
+    folders = {(c[1], c[2]) for c in snap.get("cells") or [] if c[0] == "(文件夹)"}
+    return m, folders
+
+
+def _t_check(kind, arg, snap, base=None):
+    """唯一的判定实现：真值 / 假值 / None(判不了)。中间断言与终局断言共用。"""
+    if not snap or not snap.get("ok"):
+        return None, "读不到屏幕"
+    pkg = snap.get("pkg")
+    items = [it[0] or "" for it in (snap.get("items") or [])]
+    d = dev()
+    if kind == "text":
+        if not items:
+            return None, "这一屏读不到文本"
+        try:
+            return any(re.search(arg, t) for t in items), f"屏上 /{arg}/"
+        except re.error as e:
+            return None, f"正则写错：{e}"
+    if kind == "gone":
+        if not items:
+            return None, "这一屏读不到文本"
+        hit = any(arg in t for t in items)
+        return (not hit), (f"「{arg}」已消失" if not hit else f"「{arg}」仍在屏上")
+    if kind == "pkg":
+        return pkg == arg, f"前台 {pkg}"
+    if kind == "cell":
+        name, _, want = arg.partition("=")
+        mm = re.fullmatch(r"[rR](\d)[cC](\d)", want.strip())
+        if not mm:
+            return None, f"cell 写法不对：{arg}（要 名字=r3c2）"
+        if pkg != d["launcher"]:
+            return None, f"前台是 {pkg}，不是桌面，格位判不了"
+        want_cell = (int(mm.group(1)), int(mm.group(2)))
+        if not (1 <= want_cell[0] <= len(d["grid_y"]) and 1 <= want_cell[1] <= len(d["grid_x"])):
+            return None, f"格位越界：r{want_cell[0]}c{want_cell[1]}"
+        m, _ = _t_maps(snap)
+        got = m.get(name.strip(), "ABSENT")
+        if got is None:
+            return None, f"{name} 重名，判不了"
+        want_cell = (int(mm.group(1)), int(mm.group(2)))
+        if got == "ABSENT":
+            return False, f"{name} 不在桌面（要 r{want_cell[0]}c{want_cell[1]}）"
+        return got == want_cell, f"{name} 在 r{got[0]}c{got[1]}"
+    if kind == "count":
+        if not base or not base.get("ok") or not base.get("cells"):
+            return None, "没有基线，项数判不了"
+        c = arg.strip()
+        if c == "same":
+            same = (sorted((x[0], x[1], x[2]) for x in base["cells"])
+                    == sorted((x[0], x[1], x[2]) for x in snap.get("cells") or []))
+            return same, f"布局{'一致' if same else '与基线不同'}"
+        if re.fullmatch(r"[+-]\d+", c):
+            n = len(base["cells"]) + int(c)
+            return len(snap.get("cells") or []) == n, f"项数 {len(snap.get('cells') or [])}（要 {n}）"
+        return None, f"count 值不认识：{c}（只认 same / +N / -N）"
+    if kind == "folder":
+        cell_s, _, name = arg.partition("=")
+        mm = re.fullmatch(r"[rR](\d)[cC](\d)", cell_s.strip())
+        if not mm:
+            return None, f"folder 写法不对：{arg}（要 r3c2=名字）"
+        r, c = int(mm.group(1)), int(mm.group(2))
+        if not (1 <= r <= len(d["grid_y"]) and 1 <= c <= len(d["grid_x"])):
+            return None, f"格位越界：r{r}c{c}"
+        if pkg != d["launcher"]:
+            return None, "不在桌面，翻不了文件夹"
+        got = _folder_contains(d["grid_x"][c - 1], d["grid_y"][r - 1], name.strip())
+        if got is None:
+            return None, f"打不开 r{r}c{c} 的文件夹"
+        return got, f"r{r}c{c} 文件夹{'有' if got else '没有'}「{name.strip()}」"
+    return None, f"不认识的断言 {kind}"
+
+
+def _t_step(spec, params):
+    """执行一步。返回 (ok, 说明)；解析错抛异常由 cmd_test 统一转成参数错。"""
+    kind, _, arg = spec.partition(":")
+    kind = kind.strip()
+    if kind in ("home", "back", "recents"):
+        r = a11y("input", "key", kind)
+        time.sleep(0.8)
+        return bool(r.get("ok")), kind
+    if kind == "wait":
+        time.sleep(float(arg or 1))
+        return True, f"wait {arg}s"
+    if kind == "assert":
+        # assert:[秒,]kind=arg —— 中间断言；带秒数就轮询到成立或超时
+        secs, _, body = arg.partition(",")
+        if secs.strip().replace(".", "").isdigit():
+            timeout = float(secs)
+        else:
+            timeout, body = 0.0, arg
+        k, _, v = body.partition("=")
+        deadline = time.time() + timeout
+        while True:
+            res, why = _t_check(k.strip(), v, _t_snapshot(), None)
+            if res:
+                return True, f"assert {k.strip()}：{why}"
+            if time.time() >= deadline:
+                return (None if res is None else False), f"assert {k.strip()} 未成立（{why}）"
+            time.sleep(0.35)
+    if kind == "waitfor":
+        target, _, secs = arg.partition(",")
+        deadline = time.time() + float(secs or 5)
+        while time.time() < deadline:
+            sn = _t_snapshot()
+            if sn.get("ok"):
+                if sn.get("pkg") == target.strip():
+                    return True, f"waitfor pkg {target.strip()}"
+                if any(re.search(target.strip(), (it[0] or "")) for it in (sn.get("items") or [])):
+                    return True, f"waitfor /{target.strip()}/"
+            time.sleep(0.3)
+        return False, f"waitfor {target.strip()} 超时"
+    if kind == "key":
+        r = a11y("input", "key", arg.strip())
+        time.sleep(0.8)
+        return bool(r.get("ok")), f"key {arg.strip()}"
+    if kind == "type":
+        r = a11y("input", "text", arg)
+        time.sleep(0.8)
+        return bool(r.get("ok")), "type"
+    if kind == "tap":
+        x, y = [int(v) for v in arg.split(",")[:2]]
+        r = a11y("tap", "xy", str(x), str(y))
+        time.sleep(0.7)
+        return bool(r.get("ok")), f"tap {x},{y}"
+    if kind == "swipe":
+        v = [int(x) for x in arg.split(",")]
+        r = a11y("gesture", "swipe", str(v[0]), str(v[1]), str(v[2]), str(v[3]),
+                 "--duration", str(v[4] if len(v) > 4 else 300))
+        time.sleep(0.9)
+        return bool(r.get("ok")), "swipe"
+    if kind == "drag":
+        v = [int(x) for x in arg.split(",")]
+        pick = params.get("pick") if params.get("pick") is not None else (v[4] if len(v) > 4 and v[4] else 500)
+        dur = params.get("ms") or (v[5] if len(v) > 5 and v[5] else 800)
+        hold = params.get("end_hold") if params.get("end_hold") is not None else (v[6] if len(v) > 6 and v[6] else 800)
+        dx, dy = params.get("dx") or 0, params.get("dy") or 0
+        ok, det = _gesture_drag(v[0], v[1], v[2] + dx, v[3] + dy,
+                                hold_ms=pick, dur_ms=dur, end_hold_ms=hold)
+        total = 0
+        mm = re.search(r"totalMs=(\d+)", det or "")
+        if mm:
+            total = int(mm.group(1))
+        time.sleep(max(0.6, total / 1000.0))
+        return ok, f"drag {v[0]},{v[1]}→{v[2] + dx},{v[3] + dy} pick={pick} end_hold={hold}"
+    return False, f"不认识的步骤 {spec}"
+
+
+def _t_assert(exp, base, final, steps_ok=True, steps_unknown=False):
+    """终局判定：步骤失败 → failure；读不全 → unknown；断言 → 真/假/unknown。"""
+    if steps_unknown:
+        return "unknown", ["中间断言判不了（读不全/格位不可比），不算失败"]
+    if not steps_ok:
+        return "failure", ["步骤中途失败（见上面的步骤输出）"]
+    if not final or not final.get("ok"):
+        return "unknown", ["最终快照读不到"]
+    cells = final.get("cells") or []
+    base_cells = (base or {}).get("cells") or []
+    if base_cells:
+        floor = 0.8 * len(base_cells)
+        # 合并类断言本来就少一项，阈值必须跟着改为"基线 + 声明的增量"，否则小基线下
+        # 3 项变 2 项（67%）会被当成"读不全"，把正常合并判成 unknown（selftest 抓到）。
+        c_assert = exp.get("count") or ""
+        if re.fullmatch(r"[+-]\d+", c_assert):
+            floor = min(floor, len(base_cells) + int(c_assert))
+        if len(cells) < floor:
+            return "unknown", [f"最终读数只有 {len(cells)}/{len(base_cells)} 项，读不全"]
+    else:
+        # App 界面没有格位（cells 恒为空），旧逻辑整段守卫被跳过 → 读残一半也判 success。
+        # 用 items 数量兜：基线 ≥8 项才比（太少的小屏比了全是噪声）。
+        base_items = (base or {}).get("items") or []
+        fin_items = final.get("items") or []
+        if len(base_items) >= 8 and len(fin_items) < 0.8 * len(base_items):
+            return "unknown", [f"最终读数只有 {len(fin_items)}/{len(base_items)} 项，读不全"]
+    if base and base.get("ok") and base.get("page") and final.get("page") \
+            and base["page"] != final["page"] and (exp.get("cell") or exp.get("folder")):
+        return "unknown", [f"翻页了（第 {base['page']} → {final['page']} 页），格位不可比"]
+
+    pairs = [("cell", a) for a in exp.get("cell") or []]
+    pairs += [("text", a) for a in exp.get("text") or []]
+    pairs += [("gone", a) for a in exp.get("gone") or []]
+    pairs += [("pkg", a) for a in exp.get("pkg") or []]
+    pairs += [("folder", a) for a in exp.get("folder") or []]
+    if exp.get("count"):
+        pairs.append(("count", exp["count"]))
+    if not pairs:
+        if exp.get("steps_pass") and steps_ok:
+            return "success", ["步骤全部成功（--ok-if-steps-pass）"]
+        return "unknown", ["没有给断言，判不了（要步骤即判据请加 --ok-if-steps-pass）"]
+
+    ev, bad, unknown = [], False, False
+    for kind, arg in pairs:
+        res, why = _t_check(kind, arg, final, base)
+        if res is None:
+            unknown = True
+            ev.append(f"? {why}")
+        elif res:
+            ev.append(f"✔ {why}")
+        else:
+            bad = True
+            ev.append(f"✘ {why}")
+    # 确定的反例优先于"判不了"：已拿到反例就别降级成 unknown（审核实测：混合断言时
+    # 确定失败被 unknown 吞掉，等于把真 failure 报成"没结论"）。
+    # 确定失败被 unknown 吞掉，等于把真 failure 报成"没结论"）。
+    if bad:
+        return "failure", ev
+    if unknown:
+        return "unknown", ev
+    return "success", ev
+
+
+def _t_restore(base, priority=None):
+    """退回基线：错位 ≤2、目标格空、每次重读、前台被切即停。"""
+    if not base or not base.get("ok"):
+        return False, "没有基线"
+    if info().get("packageName") != dev()["launcher"]:
+        a11y("input", "key", "home")
+        time.sleep(1.0)
+    d = dev()
+    snap = _t_snapshot()
+    if not snap.get("ok"):
+        return False, "读不到当前状态"
+    base_m, base_f = _t_maps(base)
+    cur_m, _ = _t_maps(snap)
+    bad = [(n, cell) for n, cell in base_m.items() if cell and cur_m.get(n) != cell]
+    if priority:
+        bad.sort(key=lambda t: 0 if t[0] == priority else 1)
+    if len(bad) > 2:
+        return False, f"错位 {len(bad)} 个（{'、'.join(n for n, _ in bad[:4])}），不自动还原"
+
+    def drag(x1, y1, x2, y2):
+        ok, _ = _gesture_drag(x1, y1, x2, y2, hold_ms=500, dur_ms=1200, end_hold_ms=800)
+        time.sleep(1.3)
+        if info().get("packageName") != d["launcher"]:
+            a11y("input", "key", "home")
+            time.sleep(0.8)
+            return False
+        return ok
+
+    for name, cell in bad:
+        for attempt in (1, 2):
+            snap = _t_snapshot()
+            if not snap.get("ok"):
+                return False, "还原途中读不到状态"
+            m, _ = _t_maps(snap)
+            got = m.get(name)
+            if not got or got == cell:
+                break
+            if cell in m.values():
+                break
+            print(f"  ↺ 还原 “{name}” r{got[0]}c{got[1]} → r{cell[0]}c{cell[1]}" + ("（重试）" if attempt == 2 else ""))
+            if not drag(d["grid_x"][got[1] - 1], d["grid_y"][got[0] - 1],
+                        d["grid_x"][cell[1] - 1], d["grid_y"][cell[0] - 1]):
+                return False, "还原途中前台被切走（拖成点了）"
+
+    snap = _t_snapshot()
+    if snap.get("ok"):
+        m2, f2 = _t_maps(snap)
+        miss, extra = base_f - f2, f2 - base_f
+        if len(miss) == 1 and len(extra) == 1:
+            (mr, mc), (er, ec) = next(iter(miss)), next(iter(extra))
+            if (mr, mc) not in m2.values():
+                print(f"  ↺ 还原 文件夹 r{er}c{ec} → r{mr}c{mc}")
+                drag(d["grid_x"][ec - 1], d["grid_y"][er - 1],
+                     d["grid_x"][mc - 1], d["grid_y"][mr - 1])
+
+    after = _t_snapshot()
+    if not after.get("ok"):
+        return False, "还原后读不到状态"
+    m3, f3 = _t_maps(after)
+    diff = [n for n, cell in base_m.items() if cell and m3.get(n) != cell]
+    if f3 != base_f:
+        diff.append("文件夹位置")
+    return (not diff), ("已还原" if not diff else f"仍有差异：{'、'.join(map(str, diff[:3]))}")
+
+
+def _t_gate(need_desktop=False):
+    """唯一的门禁：服务在跑 (+ 可选：前台是桌面)。返回 (退出码, 说明)，0 表示放行。"""
+    st = a11y("service", "status")
+    if not (st.get("ok") and (st.get("data") or {}).get("running")):
+        return 3, ("无障碍没在跑（state=%s）——这不是失败，是没跑"
+                   % ((st.get("data") or {}).get("state") or (st.get("error") or {}).get("code")))
+    if need_desktop:
+        pkg = info().get("packageName")
+        if pkg != dev()["launcher"]:
+            return 3, f"前台是 {pkg}，不是桌面：桌面类操作会打到 App 上"
+    return 0, ""
+
+
+def _t_ladders(a):
+    """参数梯子：一次只动一个参数；end_hold 最内层（max-trials 小时先换时间）。"""
+    def lst(v, dflt):
+        if not v:
+            return dflt
+        out = [int(x) if x else None for x in str(v).replace(" ", "").split(",")]
+        return out or dflt
+    picks = lst(getattr(a, "pick", ""), [None])
+    holds = lst(getattr(a, "end_hold", ""), [None])
+    dxs = lst(getattr(a, "dx", ""), [0])
+    dys = lst(getattr(a, "dy", ""), [0])
+    out = []
+    for x in dxs:
+        for y in dys:
+            for p in picks:
+                for h in holds:
+                    out.append({"pick": p, "end_hold": h, "dx": x, "dy": y,
+                                "ms": getattr(a, "ms", 0) or None})
+    return out or [{"pick": None, "end_hold": None, "dx": 0, "dy": 0, "ms": None}]
+
+
+def cmd_test(a):
+    """跑一串步骤并断言：success(0) / failure(1) / 参数错(2) / blocked(3) / unknown(4)。"""
+    steps = a.steps or []
+    if not steps:
+        print("✘ 至少给一步：--steps \"tap:640,300\"")
+        return 2
+    if int(getattr(a, "max_trials", 1) or 0) <= 0:
+        print("✘ --max-trials 必须 ≥1")
+        return 2
+    rc, why = _t_gate()
+    if rc:
+        print(f"✘ blocked：{why}")
+        return rc
+    exp = {"cell": getattr(a, "expect_cell", None), "text": getattr(a, "expect_text", None),
+           "gone": getattr(a, "expect_gone", None), "pkg": getattr(a, "expect_pkg", None),
+           "count": getattr(a, "expect_count", ""), "folder": getattr(a, "expect_folder", None),
+           "steps_pass": getattr(a, "ok_if_steps_pass", False)}
+    # 步骤里显式写了 assert: 就等于"有断言"——全部成立即通过，不必再要终局断言
+    if any(str(x).strip().startswith("assert:") for x in steps):
+        exp["steps_pass"] = True
+    base = _t_snapshot()
+    if not base.get("ok"):
+        print(f"✘ blocked：起点读不到（{base.get('why')}）")
+        return 3
+    edir = os.path.join("/var/minis/workspace/exp", time.strftime("%Y%m%d"),
+                       time.strftime("%H%M%S") + "-test")
+    os.makedirs(edir, exist_ok=True)
+    log = os.path.join(edir, "trials.jsonl")
+    retries = max(1, int(getattr(a, "retries", 1) or 1))
+    used, verdicts = 0, []
+    for rnd in range(retries):
+        for params in _t_ladders(a):
+            if used >= a.max_trials:
+                break
+            used += 1
+            if rnd:
+                print(f"… 第 {rnd + 1} 轮重试（先还原）")
+                _t_restore(base, priority=getattr(a, "src_name", None))
+            steps_ok, steps_unknown, notes = True, False, []
+            for spec in steps:
+                try:
+                    ok, note = _t_step(spec, params)
+                except Exception as e:                          # noqa: BLE001
+                    print(f"✘ 步骤写法错：「{spec}」（{type(e).__name__}: {e}）")
+                    return 2
+                notes.append(note)
+                print("   · " + note)
+                if ok is None:
+                    steps_unknown = True
+                    steps_ok = False
+                    break
+                if not ok:
+                    steps_ok = False
+                    break
+            final = _t_snapshot()
+            v, ev = _t_assert(exp, base, final, steps_ok=steps_ok, steps_unknown=steps_unknown)
+            verdicts.append(v)
+            _exp_log(log, {"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "steps": steps,
+                           "params": params, "verdict": v, "evidence": ev, "notes": notes})
+            mark = {"success": "✔", "failure": "✘", "unknown": "?"}[v]
+            print(f"{mark} 第{used}次 {params} → {v}")
+            for e in ev:
+                print("   " + e)
+            if v == "success":
+                if getattr(a, "restore", False):
+                    r_ok, r_why = _t_restore(base, priority=getattr(a, "src_name", None))
+                    print(f"↺ 还原：{r_why}")
+                    if not r_ok:
+                        print("  ⚠ 成功但还原不干净：证据已留，交人核对")
+                        return 3
+                return 0
+            if getattr(a, "restore", False):
+                r_ok, r_why = _t_restore(base, priority=getattr(a, "src_name", None))
+                print(f"↺ 还原：{r_why}")
+                if not r_ok and not _t_snapshot().get("ok"):
+                    print("  读不到屏幕：停")
+                    return 3
+    unknown_only = all(v == "unknown" for v in verdicts)
+    print(("? %d 次都是 unknown（读不全/判不了，不是失败）" if unknown_only else
+           "✘ %d 组参数都没过") % used + f"：依据链 {log}")
+    return 4 if unknown_only else 1
+
+
+# ---------- 自动测试：自检(selftest) + 用例集(suite) ----------
+def _st_snap(pkg, cells, page=1, items=None):
+    """构造假快照，给 selftest 用（不碰设备）。"""
+    return {"ok": True, "pkg": pkg, "page": page,
+            "cells": [(n, r, c, 0, 0) for n, r, c in cells],
+            "items": items if items is not None else [(n, 0, 0) for n, r, c in cells]}
+
+
+def cmd_selftest(a):
+    """离线自检判定引擎：不碰设备，毫秒级。改判定逻辑后先跑它。"""
+    checks = []
+
+    def chk(name, got, want):
+        checks.append((got == want, name, got, want))
+
+    base = _st_snap("com.miui.home", [("A", 1, 1), ("B", 1, 2), ("(文件夹)", 1, 3)])
+    same = _st_snap("com.miui.home", [("A", 1, 1), ("B", 1, 2), ("(文件夹)", 1, 3)])
+    moved = _st_snap("com.miui.home", [("B", 1, 1), ("(文件夹)", 1, 3), ("A", 1, 4)])
+    merged = _st_snap("com.miui.home", [("B", 1, 2), ("(文件夹)", 1, 3)])
+    partial = _st_snap("com.miui.home", [("A", 1, 1)])
+    app = _st_snap("com.mm", [], items=[("搜索", 0, 0)])
+
+    chk("无断言=unknown", _t_assert({}, base, same)[0], "unknown")
+    chk("steps_pass=success", _t_assert({"steps_pass": True}, base, same)[0], "success")
+    chk("count 值不认识=unknown", _t_assert({"count": "Same"}, base, same)[0], "unknown")
+    chk("count same 成立", _t_assert({"count": "same"}, base, same)[0], "success")
+    chk("count same 布局变了=failure", _t_assert({"count": "same"}, base, moved)[0], "failure")
+    chk("cell 命中", _t_assert({"cell": ["A=r1c1"]}, base, same)[0], "success")
+    chk("cell 不符=failure", _t_assert({"cell": ["A=r1c3"]}, base, same)[0], "failure")
+    chk("cell 越界=unknown", _t_check("cell", "A=r9c9", same, base)[0], None)
+    chk("非桌面 cell=unknown", _t_assert({"cell": ["A=r1c1"]}, base, app)[0], "unknown")
+    chk("翻页=unknown",
+        _t_assert({"cell": ["A=r1c1"]}, base, _st_snap("com.miui.home", [("A", 1, 1)], page=2))[0],
+        "unknown")
+    chk("后读残缺=unknown", _t_assert({"cell": ["A=r1c1"]}, base, partial)[0], "unknown")
+    chk("坏正则=unknown", _t_check("text", "[", same, base)[0], None)
+    chk("文本命中", _t_check("text", "A", same, base)[0], True)
+    chk("文本未命中", _t_check("text", "Zzz", same, base)[0], False)
+    chk("gone 成立", _t_check("gone", "Zzz", same, base)[0], True)
+    chk("gone 未成立", _t_check("gone", "A", same, base)[0], False)
+    chk("快照读不到=unknown", _t_assert({"cell": ["A=r1c1"]}, base, {"ok": False})[0], "unknown")
+    chk("名字不在桌面=failure", _t_assert({"cell": ["Zzz=r1c1"]}, base, same)[0], "failure")
+    dup = _st_snap("com.miui.home", [("A", 1, 1), ("A", 2, 2), ("B", 1, 3), ("(文件夹)", 2, 3)])
+    chk("重名=unknown", _t_assert({"cell": ["A=r1c1"]}, dup, dup)[0], "unknown")
+    chk("count +1 失败", _t_assert({"count": "+1"}, base, same)[0], "failure")
+    chk("无基线 count=unknown", _t_assert({"count": "-1"}, {"ok": True, "cells": []}, same)[0], "unknown")
+    chk("不认识的断言=unknown", _t_check("nope", "x", same, base)[0], None)
+    chk("folder 写法错=unknown", _t_check("folder", "xx", same, base)[0], None)
+    chk("混合断言：确定失败不降级=failure",
+        _t_assert({"text": ["Zzz"], "cell": ["A=r9c9"]}, base, same)[0], "failure")
+    # App 界面（无格位）也要有"读不全"地板：基线 40 项，终局只读到 3 项
+    app_big = _st_snap("com.mm", [], items=[(f"项{i}", 0, 0) for i in range(40)])
+    app_thin = _st_snap("com.mm", [], items=[(f"项{i}", 0, 0) for i in range(3)])
+    chk("App 读残=unknown（读不全地板）",
+        _t_assert({"gone": ["加载中"]}, app_big, app_thin)[0], "unknown")
+    chk("App 读数完整时 gone 照常判",
+        _t_assert({"gone": ["加载中"]}, app_big, app_big)[0], "success")
+    chk("pkg 命中", _t_check("pkg", "com.miui.home", same, base)[0], True)
+    chk("步骤失败=failure", _t_assert({"cell": ["A=r1c1"]}, base, same, steps_ok=False)[0], "failure")
+    chk("步骤未知=unknown", _t_assert({"cell": ["A=r1c1"]}, base, same, steps_ok=False,
+                                    steps_unknown=True)[0], "unknown")
+    old = globals().get("_folder_contains")
+    globals()["_folder_contains"] = lambda x, y, n: True
+    try:
+        chk("合并成功", _t_assert({"count": "-1", "folder": ["r1c3=A"]}, base, merged)[0], "success")
+        globals()["_folder_contains"] = lambda x, y, n: None
+        chk("文件夹读不到=unknown",
+            _t_assert({"count": "-1", "folder": ["r1c3=A"]}, base, merged)[0], "unknown")
+    finally:
+        globals()["_folder_contains"] = old
+
+    # 清理规则：三处都必须被 prune 认领，且不能误删"别人的文件"
+    chk("prune 认领 view_ 图", bool(PRUNE_OK.match("view_1796212405550_1.jpg")), True)
+    chk("prune 认领 full_ 图", bool(PRUNE_OK.match("full_view_1.jpg")), True)
+    chk("prune 不碰 lastlook.json", bool(PRUNE_OK.match("lastlook.json")), False)
+    chk("prune 不碰 secure.json", bool(PRUNE_OK.match("secure.json")), False)
+    chk("prune 不认领 preview.jpg（用户手放）", bool(PRUNE_OK.match("preview.jpg")), False)
+    chk("gc 认领 a11y 原始截图", bool(ARTIFACT_RE.match("a11y_1796212107531.png")), True)
+    chk("gc 认领录制帧", bool(ARTIFACT_RE.match("f12_1.00s.jpg")), True)
+    chk("gc 认领 prev.jpg（prune 自产物）", bool(ARTIFACT_RE.match("prev.jpg")), True)
+    # 保留策略：本地造样本，验"8 个保底 + 24h 老化"两条真分支（不靠常量自觉）
+    chk("shots 预算=8", WORK_KEEP, 8)
+    chk("shots 老化=24h", WORK_TTL, 86400)
+    chk("gc 默认=12h", GC_DEFAULT_HOURS, 12)
+    chk("spillover 不进 gc 白名单", SPILL_DIR in SAFE_DIRS, False)
+    import tempfile as _tf
+    _old_work = globals()["WORK"]
+    _old_cli = globals()["CLI_SHOT_DIR"]
+    try:
+        # 两个目录都要指向临时区，否则 prune 会去删真目录里的 a11y 原图和 learn 帧
+        with _tf.TemporaryDirectory() as tw, _tf.TemporaryDirectory() as tc:
+            globals()["WORK"], globals()["CLI_SHOT_DIR"] = tw, tc
+            os.makedirs(os.path.join(tw, "learn"))
+            for i in range(3):                     # 全部超龄：即使只有 3 个也要删光
+                p = os.path.join(tw, "view_old%d.jpg" % i)
+                open(p, "w").close()
+                os.utime(p, (time.time() - WORK_TTL - 60,) * 2)
+            prune()
+            chk("超 24h 的即使≤8 个也删", [f for f in os.listdir(tw) if PRUNE_OK.match(f)], [])
+            for i in range(10):                    # 全部新鲜：只留最新 8 个
+                p = os.path.join(tw, "view_new%02d.jpg" % i)
+                open(p, "w").close()
+                os.utime(p, (time.time() - 60 * (10 - i),) * 2)
+            prune()
+            chk("未超龄只留最新 8 个", sorted(f for f in os.listdir(tw) if PRUNE_OK.match(f)),
+                ["view_new%02d.jpg" % i for i in range(2, 10)])
+        with _tf.TemporaryDirectory() as t2:      # a11y ①：10 分钟内一律不动
+            globals()["CLI_SHOT_DIR"] = t2
+            for i in range(3):
+                p = os.path.join(t2, "a11y_%d.png" % i)
+                open(p, "w").close()
+                os.utime(p, (time.time() - 60 - i,) * 2)
+            prune()
+            chk("a11y 10 分钟内一律不动", len(os.listdir(t2)), 3)
+        with _tf.TemporaryDirectory() as t3:      # a11y ②：留最新 2 张，超 24h 也删
+            globals()["CLI_SHOT_DIR"] = t3
+            for name, age in (("a11y_old.png", WORK_TTL + 60), ("a11y_mid.png", 1300),
+                              ("a11y_fresh.png", 1200)):
+                p = os.path.join(t3, name)
+                open(p, "w").close()
+                os.utime(p, (time.time() - age,) * 2)
+            prune()
+            chk("a11y 只留最新 2 张且超 24h 也删", sorted(os.listdir(t3)),
+                ["a11y_fresh.png", "a11y_mid.png"])
+    finally:
+        globals()["WORK"], globals()["CLI_SHOT_DIR"] = _old_work, _old_cli
+
+    bad = [c for c in checks if not c[0]]
+    for ok, name, got, want in checks:
+        print(("  ✔ " if ok else "  ✘ ") + f"{name}：{got!r}" + ("" if ok else f"（应为 {want!r}）"))
+    print(("✔ 自检通过 %d/%d" % (len(checks) - len(bad), len(checks))) if not bad
+          else ("✘ 自检失败 %d 项" % len(bad)))
+    return 1 if bad else 0
+
+
+def cmd_suite(a):
+    """跑用例集：JSON 里一堆 {name, steps, expect...}，逐条判三态并汇总。
+
+    退出码沿用 scr test：0 全 success / 1 有 failure / 4 全是 unknown / 2 用例集写错 / 3 中途被 blocked。
+    用例里的 expect_* 只接受"字符串或字符串列表"：**字符串按整条正则处理**，不会按字符拆
+    （2026-11-30 审核实测：`"text":"AB"` 被拆成 /A/ 和 /B/ 两条，中文会被拆字，假过/假败）。
+    """
+    import json as _json
+    ALLOW = {"name", "steps", "expect_cell", "expect_text", "expect_gone", "expect_pkg",
+             "expect_count", "expect_folder", "restore", "ok_if_steps_pass", "pick",
+             "end_hold", "dx", "dy", "ms", "max_trials", "retries", "src_name"}
+    try:
+        doc = _json.load(open(a.file, encoding="utf-8"))
+    except Exception as e:                                      # noqa: BLE001
+        print(f"✘ 读不了用例集 {a.file}：{type(e).__name__}: {e}")
+        return 2
+    cases = doc.get("cases") if isinstance(doc, dict) else doc
+    if not isinstance(cases, list) or not cases:
+        print("✘ 用例集里没有 cases（要给数组，或 {\"cases\": [...]}）")
+        return 2
+    if getattr(a, "only", None):
+        cases = [c for c in cases if isinstance(c, dict) and any(k in (c.get("name") or "") for k in a.only)]
+        if not cases:
+            print("✘ 没有匹配的用例")
+            return 2
+
+    def as_list(v, field, name):
+        """字符串 → [字符串]（整条正则）；列表 → 原样；其它类型报错。"""
+        if v is None:
+            return None, None
+        if isinstance(v, str):
+            return [v], None
+        if isinstance(v, list) and all(isinstance(x, str) for x in v):
+            return v, None
+        return None, f"{name}：字段 {field} 只能是字符串或字符串列表，收到 {type(v).__name__}"
+
+    tally = {"success": 0, "failure": 0, "unknown": 0, "error": 0}
+    failed_names, unknown_names = [], []
+    for idx, c in enumerate(cases):
+        if not isinstance(c, dict):
+            print(f"── 第{idx + 1}条：不是对象（{type(c).__name__}），记为 error")
+            tally["error"] += 1
+            continue
+        name = c.get("name")
+        if not name:
+            name = f"第{idx + 1}条"
+            print(f"… 用例缺 name，用「{name}」（only 过滤会失效）")
+        extra = set(c) - ALLOW
+        if extra:
+            print(f"… 忽略未知字段：{'、'.join(sorted(extra))}")
+        if int(c.get("max_trials") or 1) <= 0:
+            print(f"── {name}\n   ✘ max_trials 必须 ≥1")
+            tally["error"] += 1
+            continue
+        fields = {}
+        bad_field = None
+        for f in ("expect_cell", "expect_text", "expect_gone", "expect_pkg", "expect_folder"):
+            v, err = as_list(c.get(f), f, name)
+            if err:
+                bad_field = err
+                break
+            fields[f] = v
+        if bad_field:
+            print(f"── {name}\n   ✘ {bad_field}")
+            tally["error"] += 1
+            unknown_names.append(name)
+            continue
+        print(f"── {name}")
+        ns = argparse.Namespace(
+            steps=c.get("steps") or [], expect_cell=fields["expect_cell"],
+            expect_text=fields["expect_text"], expect_gone=fields["expect_gone"],
+            expect_pkg=fields["expect_pkg"], expect_count=str(c.get("expect_count") or ""),
+            expect_folder=fields["expect_folder"], restore=bool(c.get("restore")),
+            ok_if_steps_pass=bool(c.get("ok_if_steps_pass")),
+            pick=c.get("pick") or "", end_hold=c.get("end_hold") or "",
+            dx=c.get("dx") or "", dy=c.get("dy") or "", ms=c.get("ms") or 0,
+            max_trials=c.get("max_trials") or 1, retries=c.get("retries") or 1,
+            src_name=c.get("src_name"))
+        rc = cmd_test(ns)
+        if rc == 3:                       # blocked：设备/服务有问题，整轮没意义
+            print(f"✘ 用例「{name}」被 blocked（rc=3）：中止整轮，先修前置条件")
+            return 3
+        key = {0: "success", 1: "failure", 4: "unknown"}.get(rc, "error")
+        tally[key] += 1
+        if key == "failure":
+            failed_names.append(name)
+        elif key in ("unknown", "error"):
+            unknown_names.append(name)
+        print(f"   → rc={rc}（{key}）")
+
+    print("汇总：" + " · ".join(f"{k} {v}" for k, v in tally.items()))
+    if failed_names:
+        print("失败用例：" + "、".join(failed_names))
+    if unknown_names:
+        print("未知/出错用例：" + "、".join(unknown_names))
+    if tally["error"]:
+        return 2
+    if tally["failure"]:
+        return 1
+    if tally["unknown"]:
+        return 4
+    return 0
 
 
 def cmd_do(a):
@@ -1681,6 +2371,138 @@ def cmd_do(a):
         time.sleep(0.1)
     cmd_look(argparse.Namespace(shot=False))
 
+
+# ---------- 实验闭环：门禁 → 三态判定 → 单变量搜索 → 回滚 → 产物回收 ----------
+# 根本目的：动作类操作（拖拽/点击）失败时说不出"哪一步不对"，只能盲试。这里把一次尝试
+# 做成一条可复核的实验：先门禁（服务/前台），再读前后两个完整布局状态，按固定规则判
+# success / failure / unknown，失败就回滚，并反复只调一个参数。
+# 观测上限是硬的：注入手势期间无障碍通道被串行化（实测：4.5s 手势期间 screenshot 阻塞
+# 4788ms、dump 阻塞 4543ms），所以判据只用"改前/改后"两次完整读数，不假装能看到中途。
+EXP_ROOT = "/var/minis/workspace/exp"
+# gc 默认只处理 12 小时前的：24 会让"刚堆的"一张都删不掉（实测 4 张 view_ 全被跳过），
+# 0 会把正在贴给用户的图和实验证据帧一起删——12 是"一晚任务后的堆积能清、当天现场能留"的分界。
+GC_DEFAULT_HOURS = 12
+ARTIFACT_RE = re.compile(
+    r"^(a11y_\d+\.png|prev\.(jpg|png)|(view|shot|full|pre|post|trail|f\d+)[_-][\w.-]+\.(jpg|png)|index\.json)$")
+SAFE_DIRS = ("/var/minis/workspace/shots", "/var/minis/workspace/exp",
+             "/var/minis/attachments/screenshots")
+DENY_PARTS = ("memory", "skills", "shared", "mounts", "uploads")
+
+
+def safe_remove(path, dry=False):
+    """只删白名单目录里、名字符合自己产出模式的文件。返回 (是否删了, 原因)。"""
+    if os.path.islink(path):
+        return False, "符号链接"
+    real = os.path.realpath(path)
+    if not any(real.startswith(d + os.sep) for d in SAFE_DIRS):
+        return False, "不在白名单目录"
+    if any(("/" + p + "/") in real for p in DENY_PARTS):
+        return False, "命中拒绝路径"
+    if not ARTIFACT_RE.match(os.path.basename(real)):
+        return False, "名字不认识"
+    if dry:
+        return True, "dry-run"
+    try:
+        os.remove(real)
+        return True, "deleted"
+    except OSError as e:
+        return False, str(e)
+
+
+def cmd_exp_gc(a):
+    """清理自己产出的截图：默认 dry-run，只动三个白名单目录。"""
+    now = time.time()
+    win = a.older_than * 3600
+    plan, freed, skipped = [], 0, []
+    for d in SAFE_DIRS:
+        if not os.path.isdir(d):
+            continue
+        for dirpath, _dirs, files in os.walk(d):
+            if any(("/" + p + "/") in os.path.realpath(dirpath) + "/" for p in DENY_PARTS):
+                continue
+            if os.path.exists(os.path.join(dirpath, "KEEP")):
+                continue
+            for f in files:
+                p = os.path.join(dirpath, f)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                if now - st.st_mtime < win:
+                    continue
+                if not ARTIFACT_RE.match(f):
+                    skipped.append(p)
+                    continue
+                plan.append((p, st.st_size))
+    for p, sz in plan:
+        ok, why = safe_remove(p, dry=not a.apply)
+        if ok:
+            freed += sz
+    if a.apply:                    # 帧删干净后，空的时间戳目录也一起收掉（不然 learn/ 下一堆空壳）
+        for d in SAFE_DIRS:
+            for dirpath, dirs, files in os.walk(d, topdown=False):
+                if dirpath == d or files:
+                    continue
+                try:
+                    os.rmdir(dirpath)
+                except OSError:
+                    pass
+    print(("%s %d 个文件，约 %.1f MB"
+           % ("已删除" if a.apply else "将删除（加 --apply 才真删）", len(plan), freed / 1048576.0)))
+    if skipped:
+        print("… 跳过 %d 个不是自己产出的文件，例如：%s" % (len(skipped), skipped[0]))
+    if not a.apply:
+        print("… 目录：" + "、".join(SAFE_DIRS))
+    report_untouched()             # 只报不删：spillover 是 app 的聊天图片副本，/tmp 是别人的
+    return 0
+
+
+def cmd_exp(a):
+    """常用预设（内部就是 `test`）：drag / sweep / gc。点+断言请用 `scr tap 文字 --expect`。"""
+    if a.action == "gc":
+        return cmd_exp_gc(a)
+    if not a.src or not a.to:
+        print("✘ drag 实验要 --src 图标名 --to rNcM")
+        return 2
+    m = re.fullmatch(r"[rR](\d)[cC](\d)", a.to)
+    d = dev()
+    if not m or not (1 <= int(m.group(1)) <= len(d["grid_y"])
+                     and 1 <= int(m.group(2)) <= len(d["grid_x"])):
+        print(f"✘ --to 要给合法格子（本机 {len(d['grid_y'])} 行 × {len(d['grid_x'])} 列）")
+        return 2
+    rc, why = _t_gate(need_desktop=True)
+    if rc:
+        print(f"✘ blocked：{why}")
+        return rc
+    snap = _t_snapshot()
+    if not snap.get("ok"):
+        print(f"? 实验没开始，读不到起点：{snap.get('why')}")
+        return 4
+    hit = [c for c in snap["cells"] if c[0] == a.src]
+    if len(hit) != 1:
+        print(f"✘ 桌面上 “{a.src}” 命中 {len(hit)} 个，判不了")
+        return 4
+    srcc = hit[0]
+    tr, tc = int(m.group(1)), int(m.group(2))
+    is_folder = any(c[0] == "(文件夹)" and (c[1], c[2]) == (tr, tc) for c in snap["cells"])
+    steps = [f"drag:{srcc[3]},{srcc[4]},{d['grid_x'][tc - 1]},{d['grid_y'][tr - 1]}"]
+    if is_folder:
+        exp = {"cell": None, "text": None, "gone": None, "pkg": None,
+               "count": "-1", "folder": [f"r{tr}c{tc}={a.src}"]}
+        holds = a.end_hold or ("800,2600,1500,3600,400" if a.action == "sweep" else "2600,1500")
+    else:
+        exp = {"cell": [f"{a.src}=r{tr}c{tc}"], "text": None, "gone": None, "pkg": None,
+               "count": "same", "folder": None}
+        holds = a.end_hold or ("800,2600,1500" if a.action == "sweep" else "")
+    picks = a.pick or ("500,420" if a.action == "sweep" else "")
+    ns = argparse.Namespace(steps=steps, expect_cell=exp["cell"], expect_text=None,
+                            expect_gone=None, expect_pkg=None, expect_count=exp["count"],
+                            expect_folder=exp["folder"], restore=True, pick=picks,
+                            end_hold=holds, dx=a.dx, dy=a.dy, ms=a.ms,
+                            max_trials=a.max_trials, src_name=a.src,
+                            ok_if_steps_pass=False, retries=getattr(a, "retries", 1))
+    print(f"… 预设 {a.action}：{steps[0]}（目标{'是' if is_folder else '不是'}文件夹）")
+    return cmd_test(ns)
 
 def cmd_doctor(a):
     """换机 / 授权变动后跑这一条：逐项体检，--save 把测到的常数写进 device.json。
@@ -1742,6 +2564,14 @@ def cmd_doctor(a):
         meta = a11y("ui", "screenshot", "--format", "jpeg")
         if meta.get("ok"):
             sw, sh_ = meta["data"].get("originalWidth"), meta["data"].get("originalHeight")
+            # doctor 只要元数据，那张 PNG 却会留在 attachments/screenshots 里——
+            # 而 doctor 是排障第一步、回归每次都跑，漏下来就是稳定增长。
+            _tmp = (meta["data"] or {}).get("path") or ""
+            if _tmp.startswith(CLI_SHOT_DIR):
+                try:
+                    os.remove(_tmp)
+                except OSError:
+                    pass
     except Exception:                                          # noqa: BLE001
         pass
     W, H = (sw, sh_) if (sw and sh_) else (W, H)
@@ -1779,8 +2609,8 @@ def cmd_doctor(a):
 
     # 3.5) 手势能力（1.16-beta.8 才有原生 drag；没有就得靠 a11y 兜底）
     g = a11y("gesture", "drag", "1", "1", "2", "2", "--hold-ms", "0", "--duration", "100", "--end-hold-ms", "0")
-    add("原生drag", "gesture drag 可用" if g.get("ok") else "不可用（需 1.16-beta.8+，只能 --backend a11y）",
-        bool(g.get("ok")), "升级 Minis app；老版本用 scr drag --backend a11y 走抖动兜底")
+    add("原生drag", "gesture drag 可用" if g.get("ok") else "不可用（需 1.16-beta.8+）",
+        bool(g.get("ok")), "升级 Minis app：拖拽只走原生通道")
 
     # 4) 桌面
     if pkg == d["launcher"]:
@@ -1824,16 +2654,22 @@ def cmd_doctor(a):
 def require_service():
     """开跑前先确认无障碍在跑。掉线时每条命令都要白试十几秒才报错，
     而且失败原因会被误读成"App 没装/图标找不到"——这里一次性说清楚。"""
-    try:
-        p = subprocess.run(["android-a11y-cli", "service", "ping"],
-                           capture_output=True, text=True, timeout=8)
-        out = ((p.stdout or "") + (p.stderr or "")).strip()
-    except Exception as e:                                     # noqa: BLE001
-        out = f"{type(e).__name__}: {e}"
-    if "running" not in out.lower():
-        print(f"✘ 无障碍服务不在运行：{out[:140]}")
-        print("  去 设置→无障碍→Minis 打开（用户自己操作手机时会关掉它，这属于预期）")
-        sys.exit(69)
+    # 读 data.running，不靠"文本里有没有 running 这个词"：实测回包是
+    # {"ok":true,"data":{"running":false,"state":"ENABLED_NOT_RUNNING"}}，文本匹配会把
+    # 没跑判成跑了；而截断到 140 字又把最关键的"允许受限设置"提示切掉。
+    st = a11y("service", "status", t=8)
+    if st.get("ok") and (st.get("data") or {}).get("running"):
+        return
+    data = st.get("data") or {}
+    err = st.get("error") or {}
+    det = a11y("state", t=8)                      # 这条会把完整的处置提示带出来
+    dmsg = ((det.get("error") or {}).get("message") or "").strip()
+    print(f"✘ 无障碍服务不在运行：state={data.get('state') or err.get('code') or '?'}")
+    for line in (dmsg or err.get("message") or "").split("\n"):
+        if line.strip():
+            print(f"  {line.strip()}")
+    print("  去 设置→无障碍→Minis 关一次再开（用户自己操作手机时会关掉它，这属于预期）")
+    sys.exit(3)          # blocked，不是失败（旧版 69 与失败混在一起）
 
 
 def main():
@@ -1883,48 +2719,87 @@ def main():
     p.add_argument("--all", action="store_true", help="读全部页")
     p.set_defaults(f=cmd_grid)
 
-    p = sub.add_parser("drag-into", help="拖进文件夹/格子（落点按抬起后布局补偿）")
-    p.add_argument("src", help="被拖图标的名字")
-    p.add_argument("dst", help="目标格子，如 r3c1")
-    p.add_argument("--shift", action="store_true", help="启用回填补偿（默认关闭，实测不需要）")
-    p.add_argument("--rollback", action="store_true", help="失败且目标被挤走时，自动把图标拖回原格")
-    p.add_argument("--grab-dx", type=int, default=0, help="落点 x 修正（图标中心 vs 指尖）")
-    p.add_argument("--grab-dy", type=int, default=0, help="落点 y 修正")
-    p.add_argument("--hold", type=int, default=1500)
-    p.add_argument("--pick", type=int, default=480)
-    p.add_argument("--speed", type=int, default=300, help="移动速度，默认 300（500 易被判甩动→插入）")
-    p.set_defaults(f=cmd_drag_into)
 
     p = sub.add_parser("drag")
     p.add_argument("x1"); p.add_argument("y1"); p.add_argument("x2"); p.add_argument("y2")
-    p.add_argument("--hold", type=int, default=2500, help="落点悬停毫秒：页内合并建议 2000–2500；跨页把它当边缘悬停用（1.5s≈翻1页、1.6s≈翻2页）")
+    p.add_argument("--hold", type=int, default=900, help="落点悬停毫秒。普通移动 900 够；合并进文件夹用 2600——但悬停本身不触发展开，展开靠“轨迹穿过文件夹中心 + 落点停进面板”（references/实测记录.md §6.8）；跨页当边缘悬停用（1.5s≈翻1页、1.6s≈翻2页）")
     p.add_argument("--pick", type=int, default=480, help='拿起时长毫秒数，默认 480：实测长按阈值 450–500ms，压到 420 常常没拿起、整段位移被当成桌面下滑；>550 才弹应用菜单')
-    p.add_argument("--speed", type=int, default=300, help="移动速度 px/s，默认 300（500 判甩动→插入）")
     p.add_argument("--scale", type=float, default=1, help="给的是截图坐标就写 2")
     p.add_argument("--ms", type=int, default=800, help="移动段时长（按住段用 --pick、落点段用 --hold）")
-    p.add_argument("--edge", choices=["l", "r"], help="仅 --backend a11y：先拖到左/右边缘等翻页再走落点；r=下一页，l=上一页")
-    p.add_argument("--edge-ms", type=int, default=1500, help="仅 --backend a11y：边缘停留毫秒，默认 1500（约一页）")
-    p.add_argument("--backend", choices=["drag", "auto", "a11y"], default="drag", help="drag=原生(默认)；a11y=强制抖动兜底")
     p.add_argument("--force", action="store_true", help="允许从顶部死区起手（长按抢得过系统手势时）")
     p.add_argument("--on-desktop", dest="on_desktop", action="store_true",
                    help="先断言前台是桌面，否则拒绝执行（防止手势打到别的 App 上）")
     p.set_defaults(f=cmd_drag)
 
+    p = sub.add_parser("selftest", help="离线自检判定引擎（不碰设备，毫秒级）")
+    p.set_defaults(f=cmd_selftest)
+
+    p = sub.add_parser("suite", help="跑用例集 JSON：一堆 {name,steps,expect...}")
+    p.add_argument("file", help="用例集路径，如 workspace/exp/tests/smoke.json")
+    p.add_argument("only", nargs="*", help="只跑名字含这些关键词的用例")
+    p.set_defaults(f=cmd_suite)
+
     p = sub.add_parser("doctor")
     p.add_argument("--save", action="store_true"); p.add_argument("--json", action="store_true")
     p.set_defaults(f=cmd_doctor)
 
+    p = sub.add_parser("test", help="通用测试：步骤序列 + 断言 + 三态 + 单参数扫描 + 还原")
+    p.add_argument("--steps", nargs="+", required=True,
+                   help='步骤，如 "tap:640,300" "wait:1.5" "drag:x1,y1,x2,y2,pick,dur,end" "key:back"')
+    p.add_argument("--expect-cell", dest="expect_cell", action="append",
+                   help="断言图标在指定格：名字=r3c2（可重复）")
+    p.add_argument("--expect-text", dest="expect_text", action="append", help="断言屏上出现该正则（可重复）")
+    p.add_argument("--expect-gone", dest="expect_gone", action="append", help="断言该文字消失（可重复）")
+    p.add_argument("--expect-pkg", dest="expect_pkg", action="append", help="断言前台包名（可重复 = 全部都要满足）")
+    p.add_argument("--expect-folder", dest="expect_folder", action="append",
+                   help="断言某个格子的文件夹里有指定图标：r3c2=名字（会打开文件夹核对，可重复）")
+    p.add_argument("--expect-count", dest="expect_count", default="",
+                   help="项数断言：same 或 +1/-1")
+    p.add_argument("--restore", action="store_true", help="跑完把桌面还原到基线（成功/失败都还原）")
+    p.add_argument("--retries", type=int, default=1, help="整组参数重跑几轮（应对读数抖动/偶发失败）")
+    p.add_argument("--ok-if-steps-pass", dest="ok_if_steps_pass", action="store_true",
+                   help="没写断言时，步骤全成功即算通过（默认：没断言=unknown）")
+    p.add_argument("--pick", default="", help="按住毫秒，可多档：500,420")
+    p.add_argument("--end-hold", dest="end_hold", default="", help="落点悬停毫秒，可多档：800,2600")
+    p.add_argument("--dx", default="", help="落点 x 偏移，可多档")
+    p.add_argument("--dy", default="", help="落点 y 偏移，可多档")
+    p.add_argument("--ms", type=int, default=0, help="移动段毫秒；0=用步骤内联值")
+    p.add_argument("--max-trials", dest="max_trials", type=int, default=4)
+    p.set_defaults(f=cmd_test)
+
+    p = sub.add_parser("exp", help="常用预设（内部就是 test）：drag / sweep / gc")
+    p.add_argument("action", choices=["drag", "sweep", "gc"],
+                   help="drag=拖图标到格子；sweep=自动扫时间层参数；gc=清理截图（点一下就断言请用 scr tap --expect）")
+    p.add_argument("--apply", action="store_true", help="gc：真删；不加只打印计划")
+    p.add_argument("--older-than", dest="older_than", type=float, default=GC_DEFAULT_HOURS,
+                   help="gc：只清这个小时数之前的，默认 %d" % GC_DEFAULT_HOURS)
+    p.add_argument("--src", default=None, help="drag：被拖图标的名字")
+    p.add_argument("--to", default=None, help="drag：目标格子 rNcM")
+    p.add_argument("--pick", default="", help="拿起的毫秒数，可给多档：420,500,560")
+    p.add_argument("--end-hold", dest="end_hold", default="", help="落点悬停毫秒，可给多档")
+    p.add_argument("--dx", default="", help="落点 x 偏移，可给多档：0,-20,20")
+    p.add_argument("--dy", default="", help="落点 y 偏移，可给多档")
+    p.add_argument("--ms", type=int, default=0, help="移动段毫秒；0=用步骤内联值")
+    p.add_argument("--max-trials", dest="max_trials", type=int, default=4, help="最多试几组参数")
+    p.add_argument("--retries", type=int, default=1, help="整组参数重跑几轮（应对读数抖动/偶发失败）")
+    p.set_defaults(f=cmd_exp)
+
     p = sub.add_parser("do"); p.add_argument("steps", nargs="+"); p.set_defaults(f=cmd_do)
+
 
     a = ap.parse_args()
 
     # 解析完再预检：--help 不该被无障碍状态挡住；doctor 的职责恰恰是诊断掉线，不能先拦。
-    if getattr(a, "cmd", None) and a.cmd != "doctor":
+    # doctor 诊断掉线、selftest 是离线判定自检——两者都不该被"服务没开"拦住
+    offline = (a.cmd in ("doctor", "selftest")) or (a.cmd == "exp" and getattr(a, "action", "") == "gc")
+    if getattr(a, "cmd", None) and not offline:
         require_service()
     if not getattr(a, "f", None):
         ap.print_help()
         return
-    a.f(a)
+    rc = a.f(a)
+    if isinstance(rc, int):
+        sys.exit(rc)
 
 
 if __name__ == "__main__":
