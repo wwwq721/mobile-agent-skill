@@ -30,7 +30,7 @@ KEEP = 2
 # 4 张陈图能躺 10 小时（2026-12-02 20:20 的图到次日 06:34 还在）。
 # WORK_KEEP=8：--full 一张写 view_+full_ 两份，8 个文件=4 屏，够"点前/点后"对比。
 # WORK_TTL=86400：超过一天的即使还在最新 8 个里也删；别改到 1800——
-# 本机：Android 17 机型（4 列 6 行 + Dock），换机用 scr doctor --save 重测
+#   那会让"刚贴的图，40 分钟后再发我"直接 404，而 shots 全部只有几百 KB。
 WORK_KEEP = 8
 WORK_TTL = 86400
 SYS = "com.android.systemui"
